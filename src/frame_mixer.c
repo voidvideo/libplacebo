@@ -125,7 +125,8 @@ enum pl_mixer_status pl_mixer_create(pl_mixer_registry r, const char *id,
         (q->backend != PL_MIXER_BACKEND_VULKAN && q->backend != PL_MIXER_BACKEND_CUDA) ||
         (q->export_handle && ((q->export_handle & (q->export_handle - 1)) ||
           !(gpu->export_caps.tex & q->export_handle))) ||
-        (q->backend == PL_MIXER_BACKEND_CUDA && !q->export_handle)) {
+        (q->backend == PL_MIXER_BACKEND_CUDA && !q->export_handle) ||
+        (q->completion != PL_MIXER_COMPLETION_POLL && q->completion != PL_MIXER_COMPLETION_ORDERED)) {
         s = PL_MIXER_UNSUPPORTED; goto fail;
     }
     s = e->desc.create(e->desc.priv, gpu, config, q, &m->instance);
@@ -183,7 +184,10 @@ enum pl_mixer_status pl_mixer_submit(pl_mixer m,
     j->params.frames = j->frames;
     p->retain(p->owner);
     j->status = m->entry->desc.submit(m->instance, &j->params, &j->ticket);
-    if (j->status != PL_MIXER_OK && j->status != PL_MIXER_PENDING) {
+    // SUBMITTED is admitted work under the ordered completion model only.
+    if (j->status == PL_MIXER_SUBMITTED && m->req.completion != PL_MIXER_COMPLETION_ORDERED)
+        j->status = PL_MIXER_INVALID;
+    if (j->status != PL_MIXER_OK && j->status != PL_MIXER_PENDING && j->status != PL_MIXER_SUBMITTED) {
         enum pl_mixer_status s = j->status;
         p->release(p->owner); free(j); return s;
     }
@@ -194,10 +198,14 @@ enum pl_mixer_status pl_mixer_submit(pl_mixer m,
 enum pl_mixer_status pl_mixer_poll(pl_mixer_job j)
 {
     if (!j) return PL_MIXER_INVALID;
-    if (j->status == PL_MIXER_PENDING) {
+    if (j->status == PL_MIXER_PENDING || j->status == PL_MIXER_SUBMITTED) {
         enum pl_mixer_status s = j->mixer->entry->desc.poll(j->mixer->instance, j->ticket);
         // An invalid callback result cannot prove GPU completion. Keep the lease.
-        if (s != PL_MIXER_OK && s != PL_MIXER_FAILED && s != PL_MIXER_PENDING)
+        // A submitted job never returns to PENDING.
+        const bool ordered = j->mixer->req.completion == PL_MIXER_COMPLETION_ORDERED;
+        if (s != PL_MIXER_OK && s != PL_MIXER_FAILED &&
+            !(s == PL_MIXER_PENDING && j->status == PL_MIXER_PENDING) &&
+            !(s == PL_MIXER_SUBMITTED && ordered))
             return PL_MIXER_INVALID;
         j->status = s;
     }
@@ -206,7 +214,7 @@ enum pl_mixer_status pl_mixer_poll(pl_mixer_job j)
 enum pl_mixer_status pl_mixer_job_destroy(pl_mixer_job *j)
 {
     if (!j || !*j) return PL_MIXER_INVALID;
-    if ((*j)->status == PL_MIXER_PENDING) return PL_MIXER_BUSY;
+    if ((*j)->status == PL_MIXER_PENDING || (*j)->status == PL_MIXER_SUBMITTED) return PL_MIXER_BUSY;
     pl_mixer m = (*j)->mixer;
     m->entry->desc.release_job(m->instance, (*j)->ticket);
     (*j)->params.release((*j)->params.owner);

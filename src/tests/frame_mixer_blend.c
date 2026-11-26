@@ -19,6 +19,7 @@ static enum pl_mixer_status negotiate(void *p, pl_gpu gpu,
         .backend = PL_MIXER_BACKEND_VULKAN, .domain = c->domain,
         .radius = 1, .max_frames = 2,
         .max_in_flight = 2, .format = pl_find_named_fmt(gpu, "rgba32f"),
+        .completion = c->ordered ? PL_MIXER_COMPLETION_ORDERED : PL_MIXER_COMPLETION_POLL,
     };
     return out->format ? PL_MIXER_OK : PL_MIXER_UNSUPPORTED;
 }
@@ -79,7 +80,7 @@ static enum pl_mixer_status submit(void *priv, const struct pl_mixer_job_params 
         s->allocation[f] = job->frames[f].allocation_id;
     }
     *out = ticket;
-    return PL_MIXER_PENDING;
+    return i->config.ordered ? PL_MIXER_SUBMITTED : PL_MIXER_PENDING;
 }
 static enum pl_mixer_status poll(void *priv, void *ptr)
 {
@@ -87,7 +88,7 @@ static enum pl_mixer_status poll(void *priv, void *ptr)
     struct ticket *ticket = ptr;
     i->config.stats->polls++;
     if (i->config.stats->hold || pl_tex_poll(i->gpu, ticket->output, 0))
-        return PL_MIXER_PENDING;
+        return i->config.ordered ? PL_MIXER_SUBMITTED : PL_MIXER_PENDING;
     return i->config.stats->fail ? PL_MIXER_FAILED : PL_MIXER_OK;
 }
 static void cleanup(void *priv, void *ptr)

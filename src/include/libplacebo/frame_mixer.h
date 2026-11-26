@@ -25,7 +25,7 @@ PL_API_BEGIN
 
 // External implementations use the same libplacebo ABI as their host. This
 // additional version covers the callback table, not an ABI-independent GPU SDK.
-#define PL_MIXER_ABI_VERSION 2
+#define PL_MIXER_ABI_VERSION 3
 
 typedef struct pl_mixer_registry_t *pl_mixer_registry;
 typedef struct pl_mixer_t *pl_mixer;
@@ -38,6 +38,18 @@ enum pl_mixer_status {
     PL_MIXER_INVALID,
     PL_MIXER_FAILED,
     PL_MIXER_BUSY,
+    // PL_MIXER_COMPLETION_ORDERED only: the job's GPU work is submitted and
+    // GPU-ordered before libplacebo's next use of its images (see submit).
+    PL_MIXER_SUBMITTED,
+};
+// How a job reports completion. Implementations declare abi_version 3 and
+// choose the model in their requirements; COMPLETION_POLL (0) keeps the v1
+// completion behaviour.
+enum pl_mixer_completion {
+    // OK from poll means GPU complete and every image returned.
+    PL_MIXER_COMPLETION_POLL = 0,
+    // submit returns SUBMITTED; the output may be consumed at once.
+    PL_MIXER_COMPLETION_ORDERED,
 };
 
 enum pl_mixer_backend {
@@ -72,6 +84,8 @@ struct pl_mixer_requirements {
     enum pl_handle_type export_handle;
     // Format belongs to the supplied gpu; applies to every input and output.
     pl_fmt format;
+    // The job completion model (abi_version 3).
+    enum pl_mixer_completion completion;
 };
 
 struct pl_mixer_frame {
@@ -123,9 +137,19 @@ struct pl_mixer_descriptor {
     // Any other return means no outstanding GPU/resource use and no ticket.
     // A failure after GPU submission MUST remain PENDING until poll can report
     // terminal failure with no outstanding resource use.
+    // With PL_MIXER_COMPLETION_ORDERED, submit may return PL_MIXER_SUBMITTED:
+    // the job's GPU work is submitted, and every input and the output have
+    // been returned to libplacebo (pl_vulkan_release_ex) with a semaphore that
+    // orders libplacebo's next use of each image after the job's writes. The
+    // output may be consumed at once. The job keeps its owner lease, and the
+    // textures stay allocated, until poll reports OK or FAILED, which it does
+    // without blocking once the GPU work has completed. A failure detected
+    // after SUBMITTED is reported by poll as FAILED; the output already
+    // consumed is not withdrawn. PENDING keeps its v1 meaning.
     enum pl_mixer_status (*submit)(void *instance,
         const struct pl_mixer_job_params *, void **ticket);
-    // Nonblocking. Returns only PENDING, OK or FAILED. Terminal means all external
+    // Nonblocking. Returns only PENDING, OK or FAILED, or SUBMITTED for a job
+    // still running after submit returned SUBMITTED. Terminal means all external
     // GPU access has ended AND images have been returned to libplacebo ownership.
     enum pl_mixer_status (*poll)(void *instance, void *ticket);
     void (*release_job)(void *instance, void *ticket);

@@ -1131,7 +1131,16 @@ PL_API enum pl_mixer_status pl_renderer_mixer_finish(pl_renderer_mixer,
     const struct pl_frame *target);
 // Discard is explicit: pending GPU work or longer plugin resource leases return
 // BUSY. The caller must poll to terminal completion first. It does not cancel.
+// With PL_MIXER_COMPLETION_ORDERED, a SUBMITTED request is handed to retire
+// instead, and finish accepts SUBMITTED as consumable; begin then requires only
+// that no request is active, with at most PL_RENDERER_MIXER_MAX_IN_FLIGHT (and
+// the implementation's max_in_flight) submitted requests still running.
 PL_API enum pl_mixer_status pl_renderer_mixer_discard(pl_renderer_mixer);
+#define PL_RENDERER_MIXER_MAX_IN_FLIGHT 8
+// Ordered completion: poll the finished requests without blocking and release
+// those whose GPU work ended. *failed counts those that ended FAILED after
+// submission. Returns OK when none remain, SUBMITTED while some still run.
+PL_API enum pl_mixer_status pl_renderer_mixer_retire(pl_renderer_mixer, uint32_t *failed);
 // BUSY preserves handles with admitted requests or retained plugin leases.
 PL_API enum pl_mixer_status pl_renderer_mixer_destroy(pl_renderer_mixer *);
 

@@ -285,6 +285,103 @@ static void run(pl_gpu gpu, pl_mixer_registry registry, bool linear, bool lut)
     pl_tex_destroy(gpu, &output);
     pl_renderer_destroy(&rr);
 }
+// Ordered completion: a submitted request is consumed at once, the next
+// request begins while earlier GPU work still runs (bounded by max_in_flight),
+// retire releases finished work and counts failures after submission, and
+// destroy waits for retire.
+static void run_ordered(pl_gpu gpu, pl_mixer_registry registry)
+{
+    struct source counters[2] = {0};
+    pl_tex textures[2]; struct pl_frame sources[2];
+    struct pl_tex_params tp = {.w = 4, .h = 4, .format = pl_find_named_fmt(gpu,"rgba32f"),
+        .sampleable = true, .renderable = true, .host_readable = true, .blit_dst = true};
+    for (int n = 0; n < 2; n++) {
+        float data[16][4];
+        for (int p = 0; p < 16; p++) {
+            for (int c = 0; c < 3; c++) data[p][c] = .15f + n * .2f + c * .03f;
+            data[p][3] = 1;
+        }
+        tp.initial_data = data;
+        textures[n] = pl_tex_create(gpu, &tp); REQUIRE(textures[n]);
+        sources[n] = frame(textures[n]);
+        sources[n].user_data = &counters[n];
+        sources[n].acquire = acquire; sources[n].release = unmap;
+    }
+    tp.initial_data = NULL;
+    pl_tex output = pl_tex_create(gpu, &tp); REQUIRE(output);
+    struct pl_frame target = frame(output);
+    struct source destination = {0};
+    target.user_data = &destination; target.acquire = acquire; target.release = unmap;
+    struct pl_render_params params = pl_render_fast_params;
+    params.frame_mixer_input = PL_FRAME_MIXER_INPUT_COMPLETED;
+    struct owner owner = {0};
+    struct pl_renderer_snapshot snapshot = {.params = &params, .owner = &owner,
+        .retain = retain, .release = release, .mode = PL_RENDERER_PREPARE_ASYNC};
+    struct blend_stats stats = {0};
+    struct blend_config settings = {.domain = PL_MIXER_COLOR_COMPLETED, .gain = 1, .stats = &stats, .ordered = true};
+    struct pl_mixer_config config = {.revision = 1, .data = &settings, .size = sizeof(settings)};
+    pl_mixer mixer = NULL;
+    REQUIRE(pl_mixer_create(registry, "test.vulkan-blend", gpu, &config, &mixer) == PL_MIXER_OK);
+    REQUIRE(pl_mixer_get_requirements(mixer)->completion == PL_MIXER_COMPLETION_ORDERED);
+    pl_renderer rr = pl_renderer_create(gpu->log, gpu);
+    const struct pl_frame *frames[2] = {&sources[0], &sources[1]};
+    uint64_t signatures[2] = {10, 11};
+    float relative[2] = {-.5f, .5f};
+    struct pl_frame_mix mix = {.num_frames = 2, .frames = frames, .signatures = signatures,
+                              .timestamps = relative, .vsync_duration = 1};
+    double times[2] = {0, 1};
+    pl_renderer_mixer m = NULL;
+    REQUIRE(pl_renderer_mixer_describe(rr, mixer, &mix, &target, &snapshot, &m) == PL_RENDERER_PREPARE_OK);
+    prepare(m);
+    // Held GPU work: each request is consumed as soon as it is submitted, and
+    // the output is the blend (ordered by the GPU, not by a CPU wait).
+    stats.hold = true;
+    uint32_t failed = 0;
+    for (int n = 1; n <= 2; n++) {
+        const double t = n * .25;
+        REQUIRE(pl_renderer_mixer_begin(m, &mix, times, t, 1, &target) == PL_MIXER_OK);
+        REQUIRE(pl_renderer_mixer_submit(m) == PL_MIXER_SUBMITTED);
+        REQUIRE(pl_renderer_mixer_finish(m, &target) == PL_MIXER_OK);
+        pixels(gpu, output, .15f, .35f, t, false, 1, NULL);
+        REQUIRE(pl_renderer_mixer_retire(m, &failed) == PL_MIXER_SUBMITTED && !failed);
+    }
+    // max_in_flight (2) submitted requests still run: the next begin waits.
+    REQUIRE(pl_renderer_mixer_begin(m, &mix, times, .75, 1, &target) == PL_MIXER_BUSY);
+    REQUIRE(pl_renderer_mixer_destroy(&m) == PL_MIXER_BUSY);
+    stats.hold = false;
+    pl_clock_t start = pl_clock_now();
+    while (pl_renderer_mixer_retire(m, &failed) == PL_MIXER_SUBMITTED) {
+        REQUIRE(!failed && pl_clock_diff(pl_clock_now(), start) < 20);
+        pause_poll();
+    }
+    // A failure after submission is counted by retire; the output stays.
+    stats.fail = true;
+    REQUIRE(pl_renderer_mixer_begin(m, &mix, times, .75, 1, &target) == PL_MIXER_OK);
+    REQUIRE(pl_renderer_mixer_submit(m) == PL_MIXER_SUBMITTED);
+    REQUIRE(pl_renderer_mixer_finish(m, &target) == PL_MIXER_OK);
+    pixels(gpu, output, .15f, .35f, .75f, false, 1, NULL);
+    uint32_t failures = 0;
+    start = pl_clock_now();
+    for (;;) {
+        const enum pl_mixer_status retired = pl_renderer_mixer_retire(m, &failed);
+        failures += failed;
+        if (retired == PL_MIXER_OK) break;
+        REQUIRE(retired == PL_MIXER_SUBMITTED && pl_clock_diff(pl_clock_now(), start) < 20);
+        pause_poll();
+    }
+    REQUIRE(failures == 1);
+    stats.fail = false;
+    REQUIRE(pl_renderer_mixer_destroy(&m) == PL_MIXER_OK);
+    REQUIRE(pl_mixer_destroy(&mixer) == PL_MIXER_OK);
+    REQUIRE(stats.instances == 0 && stats.submissions == stats.releases && owner.refs == 0);
+    for (int n = 0; n < 2; n++) {
+        REQUIRE(counters[n].acquired == counters[n].released);
+        pl_tex_destroy(gpu, &textures[n]);
+    }
+    pl_tex_destroy(gpu, &output);
+    pl_renderer_destroy(&rr);
+}
+
 int main(int argc, char **argv)
 {
     REQUIRE(argc == 2);
@@ -306,6 +403,7 @@ int main(int argc, char **argv)
     REQUIRE(pl_mixer_register(registry, module.mixers) == PL_MIXER_OK);
     for (int linear = 0; linear < 2; linear++)
         for (int lut = 0; lut < 2; lut++) run(vk->gpu, registry, linear, lut);
+    run_ordered(vk->gpu, registry);
     REQUIRE(pl_mixer_unregister(registry, module.mixers->id) == PL_MIXER_OK);
     REQUIRE(pl_mixer_registry_destroy(&registry) == PL_MIXER_OK);
     pl_vulkan_destroy(&vk); pl_log_destroy(&log);

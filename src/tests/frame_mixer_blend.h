@@ -9,4 +9,8 @@ struct blend_config {
     enum pl_mixer_color_domain domain;
     float gain;
     struct blend_stats *stats;
+    // Declare PL_MIXER_COMPLETION_ORDERED: submit returns SUBMITTED. The
+    // fixture dispatches through libplacebo itself, so libplacebo's later use
+    // of its images is already GPU-ordered after its writes.
+    bool ordered;
 };

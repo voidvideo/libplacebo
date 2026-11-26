@@ -2,7 +2,12 @@
 #include <assert.h>
 #include <libplacebo/frame_mixer.h>
 
-struct state { int modules, instances, leases, releases, polls; bool fail, cuda; };
+struct state {
+    int modules, instances, leases, releases, polls;
+    bool fail, cuda, submitted, ordered;
+    enum pl_mixer_completion completion;
+    enum pl_mixer_status after_submit;
+};
 static struct pl_fmt_t format = {.name = "test", .type = PL_FMT_FLOAT};
 static pl_fmt formats[] = {&format};
 static void retain(void *p) { ((struct state *) p)->modules++; }
@@ -16,6 +21,7 @@ static enum pl_mixer_status negotiate(void *p, pl_gpu gpu,
         .backend = PL_MIXER_BACKEND_VULKAN, .domain = PL_MIXER_COLOR_LINEAR,
         .radius = 1, .max_frames = 3,
         .max_in_flight = 1, .format = &format,
+        .completion = ((struct state *)p)->completion,
     };
     if (((struct state *)p)->cuda) {
         r->backend = PL_MIXER_BACKEND_CUDA;
@@ -33,14 +39,14 @@ static enum pl_mixer_status submit(void *p, const struct pl_mixer_job_params *j,
 {
     // Retain the core-owned metadata itself to verify lifetime after submission.
     *out = (void *) j;
-    return PL_MIXER_PENDING;
+    return ((struct state *)p)->submitted ? PL_MIXER_SUBMITTED : PL_MIXER_PENDING;
 }
 static enum pl_mixer_status poll(void *p, void *t)
 {
     struct state *s = p;
     const struct pl_mixer_job_params *j = t;
     assert(j->frames[0].content_id == 100);
-    if (!s->polls++) return PL_MIXER_PENDING;
+    if (!s->polls++) return s->ordered ? s->after_submit : PL_MIXER_PENDING;
     return s->fail ? PL_MIXER_FAILED : PL_MIXER_OK;
 }
 static void release_job(void *p, void *t) { ((struct state *)p)->releases++; }
@@ -120,6 +126,46 @@ int main(void)
         assert(!state.leases);
     }
     assert(state.releases == 3);
+
+    // Under the poll model, an implementation's SUBMITTED is refused and its
+    // lease is released.
+    state.submitted = true;
+    frames[0].content_id = 100;
+    assert(pl_mixer_submit(m, &job, &j) == PL_MIXER_INVALID && !j && !state.leases);
+    state.submitted = false;
+    assert(pl_mixer_destroy(&m) == PL_MIXER_OK && !m);
+
+    // An unknown completion model is refused at creation.
+    state.completion = (enum pl_mixer_completion) 7;
+    assert(pl_mixer_create(r, d.id, &gpu, &config, &m) == PL_MIXER_UNSUPPORTED && !m);
+
+    // Ordered completion: SUBMITTED is admitted work that keeps its lease and
+    // cannot be destroyed until poll reports completion, OK or FAILED. A
+    // submitted job never returns to PENDING.
+    state.completion = PL_MIXER_COMPLETION_ORDERED;
+    assert(pl_mixer_create(r, d.id, &gpu, &config, &m) == PL_MIXER_OK);
+    state.ordered = state.submitted = true;
+    for (int fail = 0; fail < 2; fail++) {
+        state.fail = fail; state.polls = 0; state.after_submit = PL_MIXER_SUBMITTED;
+        frames[0].content_id = 100;
+        assert(pl_mixer_submit(m, &job, &j) == PL_MIXER_SUBMITTED && j);
+        assert(state.leases == 1);
+        assert(pl_mixer_job_destroy(&j) == PL_MIXER_BUSY && j);
+        assert(pl_mixer_poll(j) == PL_MIXER_SUBMITTED);
+        assert(pl_mixer_poll(j) == (fail ? PL_MIXER_FAILED : PL_MIXER_OK));
+        assert(pl_mixer_job_destroy(&j) == PL_MIXER_OK && !state.leases);
+    }
+    state.fail = false; state.polls = 0; state.after_submit = PL_MIXER_PENDING;
+    assert(pl_mixer_submit(m, &job, &j) == PL_MIXER_SUBMITTED);
+    assert(pl_mixer_poll(j) == PL_MIXER_INVALID && "a submitted job never returns to PENDING");
+    assert(pl_mixer_poll(j) == PL_MIXER_OK);
+    assert(pl_mixer_job_destroy(&j) == PL_MIXER_OK && !state.leases);
+    // A recording job (PENDING) may become SUBMITTED through poll.
+    state.submitted = false; state.polls = 0; state.after_submit = PL_MIXER_SUBMITTED;
+    assert(pl_mixer_submit(m, &job, &j) == PL_MIXER_PENDING);
+    assert(pl_mixer_poll(j) == PL_MIXER_SUBMITTED);
+    assert(pl_mixer_poll(j) == PL_MIXER_OK);
+    assert(pl_mixer_job_destroy(&j) == PL_MIXER_OK && !state.leases);
     assert(pl_mixer_destroy(&m) == PL_MIXER_OK && !m);
     assert(!state.instances);
     assert(pl_mixer_unregister(r, d.id) == PL_MIXER_OK);

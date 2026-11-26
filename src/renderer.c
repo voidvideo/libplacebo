@@ -6649,6 +6649,11 @@ struct pl_renderer_mixer_t {
     pl_mixer_job job;
     enum pl_mixer_status status;
     unsigned leases;
+    // COMPLETION_ORDERED: finished requests whose GPU work may still run;
+    // retire releases them once poll reports completion.
+    bool ordered;
+    pl_mixer_job retiring[PL_RENDERER_MIXER_MAX_IN_FLIGHT];
+    int num_retiring;
     uint64_t epoch;
     bool have_epoch, active, submitted;
     const struct pl_custom_lut *target_lut;
@@ -6728,6 +6733,7 @@ enum pl_renderer_prepare_result pl_renderer_mixer_describe(
     m->mixer = mixer;
     pl_mixer_retain(mixer);
     m->requirements = *q;
+    m->ordered = q->completion == PL_MIXER_COMPLETION_ORDERED;
     m->target_lut = target->lut;
     m->target_lut_signature = target->lut ? target->lut->signature : 0;
     m->target_lut_type = target->lut_type;
@@ -6822,7 +6828,12 @@ enum pl_mixer_status pl_renderer_mixer_begin(pl_renderer_mixer m,
 {
     if (!m || !images || !source_pts || !target || !images->frames ||
         !images->signatures || !isfinite(pts)) return PL_MIXER_INVALID;
-    if (m->active || m->leases) return PL_MIXER_BUSY;
+    // Ordered completion: earlier jobs' leases do not block the next request;
+    // the GPU orders reuse of their images. Their count is bounded.
+    if (m->active || (!m->ordered && m->leases)) return PL_MIXER_BUSY;
+    if (m->ordered && (m->num_retiring >= PL_RENDERER_MIXER_MAX_IN_FLIGHT ||
+                       (uint32_t) m->num_retiring >= m->requirements.max_in_flight))
+        return PL_MIXER_BUSY;
     if (!mixer_target_configuration_matches(m, target)) return PL_MIXER_INVALID;
     pl_renderer_preparation p = m->graph;
     if (images->num_frames <= 0 || images->num_frames > m->requirements.max_frames ||
@@ -6939,13 +6950,39 @@ enum pl_mixer_status pl_renderer_mixer_poll(pl_renderer_mixer m)
 enum pl_mixer_status pl_renderer_mixer_discard(pl_renderer_mixer m)
 {
     if (!m || !m->active) return PL_MIXER_INVALID;
+    if (m->ordered && m->job && m->status == PL_MIXER_SUBMITTED) {
+        // Submitted work completes on the GPU; retire releases it.
+        m->retiring[m->num_retiring++] = m->job;
+        m->job = NULL;
+        m->active = false;
+        return PL_MIXER_OK;
+    }
     if (m->job) {
         enum pl_mixer_status s = pl_mixer_job_destroy(&m->job);
         if (s != PL_MIXER_OK) return s;
     }
-    if (m->leases) return PL_MIXER_BUSY;
+    if (!m->ordered && m->leases) return PL_MIXER_BUSY;
     m->active = false;
     return PL_MIXER_OK;
+}
+
+enum pl_mixer_status pl_renderer_mixer_retire(pl_renderer_mixer m, uint32_t *failed)
+{
+    if (failed) *failed = 0;
+    if (!m) return PL_MIXER_INVALID;
+    int kept = 0;
+    for (int i = 0; i < m->num_retiring; i++) {
+        pl_mixer_job job = m->retiring[i];
+        enum pl_mixer_status s = pl_mixer_poll(job);
+        if (s == PL_MIXER_OK || s == PL_MIXER_FAILED) {
+            if (s == PL_MIXER_FAILED && failed) (*failed)++;
+            pl_mixer_job_destroy(&job);
+            continue;
+        }
+        m->retiring[kept++] = job;
+    }
+    m->num_retiring = kept;
+    return kept ? PL_MIXER_SUBMITTED : PL_MIXER_OK;
 }
 static bool mixer_target_matches(pl_renderer_mixer m, const struct pl_frame *target)
 {
@@ -6962,8 +6999,11 @@ static bool mixer_target_matches(pl_renderer_mixer m, const struct pl_frame *tar
 enum pl_mixer_status pl_renderer_mixer_finish(pl_renderer_mixer m, const struct pl_frame *target)
 {
     if (!m || !target || !m->active || !m->job) return PL_MIXER_INVALID;
-    if (m->status != PL_MIXER_OK) return m->status;
-    if (m->leases > 1) return PL_MIXER_BUSY;
+    // An ordered job's output is consumable once submitted: libplacebo's use
+    // waits on the semaphore its images were returned with.
+    const bool consumable = m->status == PL_MIXER_OK || (m->ordered && m->status == PL_MIXER_SUBMITTED);
+    if (!consumable) return m->status;
+    if (!m->ordered && m->leases > 1) return PL_MIXER_BUSY;
     if (!mixer_target_matches(m, target)) return PL_MIXER_INVALID;
     enum pl_renderer_prepare_result result = mixer_output(m, target, false);
     if (result != PL_RENDERER_PREPARE_OK) return mixer_prepare_status(result);
@@ -6985,7 +7025,7 @@ enum pl_mixer_status pl_renderer_mixer_destroy(pl_renderer_mixer *ptr)
 {
     if (!ptr || !*ptr) return PL_MIXER_INVALID;
     pl_renderer_mixer m = *ptr;
-    if (m->active || m->leases || m->job) return PL_MIXER_BUSY;
+    if (m->active || m->leases || m->job || m->num_retiring) return PL_MIXER_BUSY;
     pl_tex_destroy(m->graph->rr->gpu, &m->output.texture);
     pl_renderer_prepare_destroy(&m->graph);
     pl_mixer_release(m->mixer);
