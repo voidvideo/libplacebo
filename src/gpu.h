@@ -72,6 +72,9 @@ struct pl_gpu_fns {
     GPU_PFN(buf_copy);
     GPU_PFN(buf_export); // optional if !gpu->export_caps.buf
     GPU_PFN(buf_poll); // optional: if NULL, buffers are always free to use
+    // Whether `buf` is idle now. Unlike `buf_poll`, this never submits queued
+    // commands. Required for `pl_pass_run_vbo_checked` with rings.
+    bool (*buf_idle)(pl_gpu gpu, pl_buf buf);
     GPU_PFN(desc_namespace);
     GPU_PFN(pass_create);
     GPU_PFN(pass_run);
@@ -217,8 +220,8 @@ enum pl_prepared_pass_run_result pl_pass_run_checked(
     pl_gpu gpu, const struct pl_pass_run_params *params, bool prepared);
 
 // Drawable buffers kept by a pass for `pl_pass_run_vbo_checked`. A buffer is
-// reused only once `pl_buf_poll(gpu, buf, 0)` reports it idle; otherwise a new
-// one is allocated. The size matches the per-pass descriptor set count of the
+// reused only once the backend's `buf_idle` reports it idle, which neither
+// waits nor submits queued commands; otherwise a new one is allocated. The size matches the per-pass descriptor set count of the
 // Vulkan backend (`pl_pass_vk.dss`), which bounds how many runs of a pass can
 // be in flight. Runs beyond that use a buffer destroyed after the run.
 #define PL_VBO_RING_SIZE 16

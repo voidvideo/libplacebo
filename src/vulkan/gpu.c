@@ -824,6 +824,7 @@ static const struct pl_gpu_fns pl_fns_vk = {
     .buf_copy               = vk_buf_copy,
     .buf_export             = vk_buf_export,
     .buf_poll               = vk_buf_poll,
+    .buf_idle               = vk_buf_idle,
     .desc_namespace         = vk_desc_namespace,
     .pass_create            = vk_pass_create,
     .pass_create_prepared   = vk_pass_create_prepared,

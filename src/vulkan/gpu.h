@@ -155,6 +155,7 @@ void vk_buf_copy(pl_gpu, pl_buf dst, size_t dst_offset,
                  pl_buf src, size_t src_offset, size_t size);
 bool vk_buf_export(pl_gpu, pl_buf);
 bool vk_buf_poll(pl_gpu, pl_buf, uint64_t timeout);
+bool vk_buf_idle(pl_gpu, pl_buf);
 
 // Helper to ease buffer barrier creation. (`offset` is relative to pl_buf)
 void vk_buf_barrier(pl_gpu, struct vk_cmd *, pl_buf, VkPipelineStageFlags2,

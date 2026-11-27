@@ -373,6 +373,16 @@ void vk_buf_flush(pl_gpu gpu, struct vk_cmd *cmd, pl_buf buf,
     pl_rc_ref(&buf_vk->rc);
 }
 
+bool vk_buf_idle(pl_gpu gpu, pl_buf buf)
+{
+    struct pl_vk *p = PL_PRIV(gpu);
+    struct pl_buf_vk *buf_vk = PL_PRIV(buf);
+
+    // Retire completed commands without waiting or submitting queued ones
+    vk_poll_commands(p->vk, 0);
+    return pl_rc_count(&buf_vk->rc) == 1;
+}
+
 bool vk_buf_poll(pl_gpu gpu, pl_buf buf, uint64_t timeout)
 {
     struct pl_vk *p = PL_PRIV(gpu);

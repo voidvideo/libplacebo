@@ -1196,12 +1196,14 @@ static pl_buf vbo_create(pl_gpu gpu, size_t size, const void *data)
 static pl_buf vbo_ring_get(pl_gpu gpu, struct pl_vbo_ring *ring, size_t size,
                            const void *data, bool *transient)
 {
+    const struct pl_gpu_fns *impl = PL_PRIV(gpu);
+    pl_assert(!ring || impl->buf_idle);
     *transient = false;
     const int num = ring ? ring->num : 0;
     for (int n = 0; n < num; n++) {
         const int i = (ring->next + n) % num;
         pl_buf buf = ring->bufs[i];
-        if (pl_buf_poll(gpu, buf, 0))
+        if (!impl->buf_idle(gpu, buf))
             continue; // still in use
 
         if (buf->params.size >= size) {
