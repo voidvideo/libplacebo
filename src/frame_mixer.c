@@ -18,7 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <libplacebo/frame_mixer.h>
+#include "frame_mixer_job.h"
 
 struct entry {
     struct pl_mixer_descriptor desc;
@@ -32,13 +32,6 @@ struct pl_mixer_t {
     pl_gpu gpu;
     struct pl_mixer_requirements req;
     unsigned jobs, owners;
-};
-struct pl_mixer_job_t {
-    pl_mixer mixer;
-    struct pl_mixer_job_params params;
-    void *ticket;
-    enum pl_mixer_status status;
-    struct pl_mixer_frame frames[];
 };
 
 pl_mixer_registry pl_mixer_registry_create(void)
@@ -158,12 +151,14 @@ static bool texture_valid(pl_mixer m, pl_tex t)
         t->params.w > 0 && t->params.h > 0 && !t->params.d;
 }
 enum pl_mixer_status pl_mixer_submit(pl_mixer m,
-    const struct pl_mixer_job_params *p, pl_mixer_job *out)
+    const struct pl_mixer_job_params *p, pl_mixer_job j, pl_mixer_job *out)
 {
     if (!out) return PL_MIXER_INVALID;
     *out = NULL;
+    if (!j) return PL_MIXER_INVALID;
+    if (j->mixer) return PL_MIXER_BUSY;
     if (!m || !p || !p->retain || !p->release || !p->frames ||
-        !isfinite(p->pts) || !p->num_frames ||
+        !isfinite(p->pts) || !p->num_frames || p->num_frames > PL_MIXER_JOB_MAX_FRAMES ||
         p->num_frames > m->req.max_frames || !texture_valid(m, p->output) ||
         (m->req.domain == PL_MIXER_COLOR_LINEAR && p->color.transfer != PL_COLOR_TRC_LINEAR))
         return PL_MIXER_INVALID;
@@ -174,13 +169,9 @@ enum pl_mixer_status pl_mixer_submit(pl_mixer m,
             !isfinite(f->pts) || (i && f->pts <= p->frames[i-1].pts))
             return PL_MIXER_INVALID;
     }
-    size_t bytes = (size_t) p->num_frames * sizeof(*p->frames);
-    if (bytes / sizeof(*p->frames) != p->num_frames ||
-        bytes > SIZE_MAX - sizeof(struct pl_mixer_job_t)) return PL_MIXER_INVALID;
-    pl_mixer_job j = calloc(1, sizeof(*j) + bytes);
-    if (!j) return PL_MIXER_FAILED;
-    j->mixer = m; j->params = *p;
-    memcpy(j->frames, p->frames, bytes);
+    // The caller-owned record holds the job; submission allocates nothing.
+    *j = (struct pl_mixer_job_t) { .mixer = m, .params = *p };
+    memcpy(j->frames, p->frames, p->num_frames * sizeof(*p->frames));
     j->params.frames = j->frames;
     p->retain(p->owner);
     j->status = m->entry->desc.submit(m->instance, &j->params, &j->ticket);
@@ -189,7 +180,9 @@ enum pl_mixer_status pl_mixer_submit(pl_mixer m,
         j->status = PL_MIXER_INVALID;
     if (j->status != PL_MIXER_OK && j->status != PL_MIXER_PENDING && j->status != PL_MIXER_SUBMITTED) {
         enum pl_mixer_status s = j->status;
-        p->release(p->owner); free(j); return s;
+        p->release(p->owner);
+        *j = (struct pl_mixer_job_t) {0};
+        return s;
     }
     m->jobs++;
     *out = j;
@@ -219,7 +212,8 @@ enum pl_mixer_status pl_mixer_job_destroy(pl_mixer_job *j)
     m->entry->desc.release_job(m->instance, (*j)->ticket);
     (*j)->params.release((*j)->params.owner);
     m->jobs--;
-    free(*j); *j = NULL;
+    **j = (struct pl_mixer_job_t) {0};
+    *j = NULL;
     return PL_MIXER_OK;
 }
 

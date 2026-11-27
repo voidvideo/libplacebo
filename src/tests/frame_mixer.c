@@ -1,6 +1,6 @@
 #include "utils.h"
 #include <assert.h>
-#include <libplacebo/frame_mixer.h>
+#include "frame_mixer_job.h"
 
 struct state {
     int modules, instances, leases, releases, polls;
@@ -94,28 +94,29 @@ int main(void)
         .retain = lease, .release = unlease,
     };
     pl_mixer_job j = NULL, second = NULL;
+    struct pl_mixer_job_t records[2] = {0};
     job.pts = 0;
     job.num_frames = 1; // A normal queue selection may contain one exact frame.
-    assert(pl_mixer_submit(m, &job, &j) == PL_MIXER_PENDING);
+    assert(pl_mixer_submit(m, &job, &records[0], &j) == PL_MIXER_PENDING);
     assert(pl_mixer_poll(j) == PL_MIXER_PENDING);
     assert(pl_mixer_poll(j) == PL_MIXER_OK);
     assert(pl_mixer_job_destroy(&j) == PL_MIXER_OK);
     job.pts = .5;
     job.num_frames = 2;
     job.color.transfer = PL_COLOR_TRC_SRGB;
-    assert(pl_mixer_submit(m, &job, &j) == PL_MIXER_INVALID);
+    assert(pl_mixer_submit(m, &job, &records[0], &j) == PL_MIXER_INVALID);
     job.color.transfer = PL_COLOR_TRC_LINEAR;
     job.output = frames[0].texture;
-    assert(pl_mixer_submit(m, &job, &j) == PL_MIXER_INVALID);
+    assert(pl_mixer_submit(m, &job, &records[0], &j) == PL_MIXER_INVALID);
     assert(!state.leases);
     job.output = &tex[2];
     for (int fail = 0; fail < 2; fail++) {
         state.fail = fail; state.polls = 0;
         frames[0].content_id = 100;
-        assert(pl_mixer_submit(m, &job, &j) == PL_MIXER_PENDING);
+        assert(pl_mixer_submit(m, &job, &records[0], &j) == PL_MIXER_PENDING);
         frames[0].content_id = 999; // core must have copied input descriptors
         assert(state.leases == 1);
-        assert(pl_mixer_submit(m, &job, &second) == PL_MIXER_BUSY && !second);
+        assert(pl_mixer_submit(m, &job, &records[1], &second) == PL_MIXER_BUSY && !second);
         assert(pl_mixer_destroy(&m) == PL_MIXER_BUSY);
         assert(pl_mixer_job_destroy(&j) == PL_MIXER_BUSY && j);
         assert(pl_mixer_poll(j) == PL_MIXER_PENDING);
@@ -131,7 +132,7 @@ int main(void)
     // lease is released.
     state.submitted = true;
     frames[0].content_id = 100;
-    assert(pl_mixer_submit(m, &job, &j) == PL_MIXER_INVALID && !j && !state.leases);
+    assert(pl_mixer_submit(m, &job, &records[0], &j) == PL_MIXER_INVALID && !j && !state.leases);
     state.submitted = false;
     assert(pl_mixer_destroy(&m) == PL_MIXER_OK && !m);
 
@@ -148,7 +149,7 @@ int main(void)
     for (int fail = 0; fail < 2; fail++) {
         state.fail = fail; state.polls = 0; state.after_submit = PL_MIXER_SUBMITTED;
         frames[0].content_id = 100;
-        assert(pl_mixer_submit(m, &job, &j) == PL_MIXER_SUBMITTED && j);
+        assert(pl_mixer_submit(m, &job, &records[0], &j) == PL_MIXER_SUBMITTED && j);
         assert(state.leases == 1);
         assert(pl_mixer_job_destroy(&j) == PL_MIXER_BUSY && j);
         assert(pl_mixer_poll(j) == PL_MIXER_SUBMITTED);
@@ -156,13 +157,13 @@ int main(void)
         assert(pl_mixer_job_destroy(&j) == PL_MIXER_OK && !state.leases);
     }
     state.fail = false; state.polls = 0; state.after_submit = PL_MIXER_PENDING;
-    assert(pl_mixer_submit(m, &job, &j) == PL_MIXER_SUBMITTED);
+    assert(pl_mixer_submit(m, &job, &records[0], &j) == PL_MIXER_SUBMITTED);
     assert(pl_mixer_poll(j) == PL_MIXER_INVALID && "a submitted job never returns to PENDING");
     assert(pl_mixer_poll(j) == PL_MIXER_OK);
     assert(pl_mixer_job_destroy(&j) == PL_MIXER_OK && !state.leases);
     // A recording job (PENDING) may become SUBMITTED through poll.
     state.submitted = false; state.polls = 0; state.after_submit = PL_MIXER_SUBMITTED;
-    assert(pl_mixer_submit(m, &job, &j) == PL_MIXER_PENDING);
+    assert(pl_mixer_submit(m, &job, &records[0], &j) == PL_MIXER_PENDING);
     assert(pl_mixer_poll(j) == PL_MIXER_SUBMITTED);
     assert(pl_mixer_poll(j) == PL_MIXER_OK);
     assert(pl_mixer_job_destroy(&j) == PL_MIXER_OK && !state.leases);

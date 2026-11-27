@@ -8,7 +8,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-#include <libplacebo/frame_mixer.h>
+#include "../frame_mixer_job.h"
 
 void *mixer_test_calloc(size_t n, size_t size);
 void mixer_test_free(void *ptr);
@@ -206,21 +206,22 @@ static void cycles(void)
         d.submit = NULL; // registration must own its table copy
         pl_mixer old = make_instance(r, "stress", cycle * 2);
         struct input in[4]; pl_mixer_job jobs[4] = {0};
+        struct pl_mixer_job_t records[4] = {0};
         for (int n = 0; n < 3; n++) {
             input_init(&in[n], cycle * 4 + n);
-            assert(pl_mixer_submit(old, &in[n].job, &jobs[n]) == PL_MIXER_PENDING);
+            assert(pl_mixer_submit(old, &in[n].job, &records[n], &jobs[n]) == PL_MIXER_PENDING);
             in[n].job.epoch = UINT64_MAX;
             in[n].frames[0].content_id = UINT64_MAX; // retained metadata is independent
         }
         input_init(&in[3], cycle * 4 + 3);
-        assert(pl_mixer_submit(old, &in[3].job, &jobs[3]) == PL_MIXER_BUSY);
+        assert(pl_mixer_submit(old, &in[3].job, &records[3], &jobs[3]) == PL_MIXER_BUSY);
         assert(!jobs[3] && !in[3].owner.retains);
         // New configuration can exist while an older generation still has work.
         pl_mixer next = make_instance(r, "stress", cycle * 2 + 1);
         assert(module.instances[0].revision == cycle * 2);
         assert(module.instances[0].setting == (int)(cycle * 2));
         assert(module.instances[1].setting == (int)(cycle * 2 + 1));
-        assert(pl_mixer_submit(next, &in[3].job, &jobs[3]) == PL_MIXER_PENDING);
+        assert(pl_mixer_submit(next, &in[3].job, &records[3], &jobs[3]) == PL_MIXER_PENDING);
         assert(pl_mixer_unregister(r, "stress") == PL_MIXER_BUSY);
         assert(pl_mixer_registry_destroy(&r) == PL_MIXER_BUSY);
         for (int n = 0; n < 4; n++) {
@@ -288,18 +289,25 @@ static void failures(void)
     }
     m = make_instance(r, d.id, 1);
     struct input in; input_init(&in, 1); pl_mixer_job j = NULL;
-    fail_next = 1;
-    assert(pl_mixer_submit(m, &in.job, &j) == PL_MIXER_FAILED);
-    assert(!j && !in.owner.retains && !module.submits && allocations == 3);
+    struct pl_mixer_job_t record = {0};
     for (unsigned i = 0; i < sizeof(errors)/sizeof(errors[0]); i++) {
         module.submission_result = errors[i];
-        assert(pl_mixer_submit(m, &in.job, &j) == errors[i]);
+        assert(pl_mixer_submit(m, &in.job, &record, &j) == errors[i]);
         assert(!j && !in.owner.refs && !module.cleanups && allocations == 3);
-        assert(in.owner.retains == in.owner.releases);
+        assert(in.owner.retains == in.owner.releases && !record.mixer);
     }
     // Immediate completion is valid; poll must not invoke the plugin again.
+    // The caller-owned record holds the job: submission allocates nothing.
     module.submission_result = PL_MIXER_OK;
-    assert(pl_mixer_submit(m, &in.job, &j) == PL_MIXER_OK);
+    fail_next = 1;
+    assert(pl_mixer_submit(m, &in.job, &record, &j) == PL_MIXER_OK && j == &record);
+    assert(fail_next == 1 && allocations == 3);
+    fail_next = 0;
+    // A record that holds a job is never reused.
+    pl_mixer_job second = NULL;
+    unsigned retains = in.owner.retains, submits = module.submits;
+    assert(pl_mixer_submit(m, &in.job, &record, &second) == PL_MIXER_BUSY && !second);
+    assert(in.owner.retains == retains && module.submits == submits);
     assert(pl_mixer_poll(j) == PL_MIXER_OK && !module.tickets[0].polls);
     assert(pl_mixer_destroy(&m) == PL_MIXER_BUSY); // even complete tickets need release
     assert(pl_mixer_job_destroy(&j) == PL_MIXER_OK);
@@ -336,7 +344,8 @@ static void invalid_jobs(void)
         case 15: in.job.color.transfer = PL_COLOR_TRC_SRGB; break;
         }
         pl_mixer_job j = NULL;
-        assert(pl_mixer_submit(m, &in.job, &j) == PL_MIXER_INVALID);
+        struct pl_mixer_job_t record = {0};
+        assert(pl_mixer_submit(m, &in.job, &record, &j) == PL_MIXER_INVALID);
         assert(!j && !module.submits && !in.owner.retains && allocations == 3);
     }
     assert(pl_mixer_destroy(&m) == PL_MIXER_OK);
@@ -445,8 +454,9 @@ static void exact_sample_and_completed_color(void)
     in.job.num_frames = 3;
     // Exact sample is additional to the required one past and one future frame.
     pl_mixer_job j = NULL;
+    struct pl_mixer_job_t record = {0};
     for (unsigned i = 0; i < 16; i++) {
-        assert(pl_mixer_submit(m, &in.job, &j) == PL_MIXER_OK);
+        assert(pl_mixer_submit(m, &in.job, &record, &j) == PL_MIXER_OK);
         assert(pl_mixer_job_destroy(&j) == PL_MIXER_OK && !j);
     }
     assert(in.owner.retains == 16 && in.owner.releases == 16 && !in.owner.refs);
@@ -465,12 +475,13 @@ static void shared_frame_lease(void)
     assert(pl_mixer_register(r, &d) == PL_MIXER_OK);
     pl_mixer m = make_instance(r, d.id, 1);
     struct input in[3]; pl_mixer_job jobs[3] = {0};
+    struct pl_mixer_job_t records[3] = {0};
     for (unsigned n = 0; n < 3; n++) {
         input_init(&in[n], 1);
         in[n].job.frames = in[0].frames; // three outputs reuse one source pair
         in[n].job.owner = &in[0].owner; // one owner retains all fixture textures
         in[n].job.pts = .25 * (n + 1);
-        assert(pl_mixer_submit(m, &in[n].job, &jobs[n]) == PL_MIXER_PENDING);
+        assert(pl_mixer_submit(m, &in[n].job, &records[n], &jobs[n]) == PL_MIXER_PENDING);
     }
     assert(in[0].owner.refs == 3);
     const unsigned order[] = {2, 0, 1};

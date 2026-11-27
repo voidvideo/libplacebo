@@ -18,7 +18,8 @@ static enum pl_mixer_status negotiate(void *p, pl_gpu gpu,
     *out = (struct pl_mixer_requirements) {
         .backend = PL_MIXER_BACKEND_VULKAN, .domain = c->domain,
         .radius = 1, .max_frames = 2,
-        .max_in_flight = 2, .format = pl_find_named_fmt(gpu, "rgba32f"),
+        .max_in_flight = c->max_in_flight ? c->max_in_flight : 2,
+        .format = pl_find_named_fmt(gpu, "rgba32f"),
         .completion = c->ordered ? PL_MIXER_COMPLETION_ORDERED : PL_MIXER_COMPLETION_POLL,
     };
     return out->format ? PL_MIXER_OK : PL_MIXER_UNSUPPORTED;

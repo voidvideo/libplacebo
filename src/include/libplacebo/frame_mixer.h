@@ -29,7 +29,6 @@ PL_API_BEGIN
 
 typedef struct pl_mixer_registry_t *pl_mixer_registry;
 typedef struct pl_mixer_t *pl_mixer;
-typedef struct pl_mixer_job_t *pl_mixer_job;
 
 enum pl_mixer_status {
     PL_MIXER_OK = 0,
@@ -195,11 +194,8 @@ PL_API void pl_mixer_retain(pl_mixer);
 PL_API void pl_mixer_release(pl_mixer);
 // BUSY preserves the instance until all jobs and retained owners have released.
 PL_API enum pl_mixer_status pl_mixer_destroy(pl_mixer *);
-PL_API enum pl_mixer_status pl_mixer_submit(pl_mixer,
-    const struct pl_mixer_job_params *, pl_mixer_job *out);
-PL_API enum pl_mixer_status pl_mixer_poll(pl_mixer_job);
-// BUSY preserves pending jobs and their leases. No implicit cancellation or wait.
-PL_API enum pl_mixer_status pl_mixer_job_destroy(pl_mixer_job *);
+// Jobs are submitted, polled and released only through pl_renderer_mixer
+// (renderer.h), which owns a fixed pool of job records.
 
 // Vulkan implementations can use pl_vulkan_unwrap/hold_ex/release_ex on the
 // supplied gpu/textures. CUDA implementations use exportable texture storage

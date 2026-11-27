@@ -13,4 +13,6 @@ struct blend_config {
     // fixture dispatches through libplacebo itself, so libplacebo's later use
     // of its images is already GPU-ordered after its writes.
     bool ordered;
+    // Declared max_in_flight; zero declares 2.
+    uint32_t max_in_flight;
 };

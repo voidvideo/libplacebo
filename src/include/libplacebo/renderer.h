@@ -1136,6 +1136,8 @@ PL_API enum pl_mixer_status pl_renderer_mixer_finish(pl_renderer_mixer,
 // that no request is active, with at most PL_RENDERER_MIXER_MAX_IN_FLIGHT (and
 // the implementation's max_in_flight) submitted requests still running.
 PL_API enum pl_mixer_status pl_renderer_mixer_discard(pl_renderer_mixer);
+// Each handle owns a fixed pool of this many job records, one per admitted
+// request; begin reports BUSY at once while every record is still held.
 #define PL_RENDERER_MIXER_MAX_IN_FLIGHT 8
 // Ordered completion: poll the finished requests without blocking and release
 // those whose GPU work ended. *failed counts those that ended FAILED after

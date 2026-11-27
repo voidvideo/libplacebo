@@ -22,6 +22,7 @@
 #include "hash.h"
 #include "shaders.h"
 #include "dispatch.h"
+#include "frame_mixer_job.h"
 
 #include <libplacebo/renderer.h>
 
@@ -6686,6 +6687,9 @@ struct pl_renderer_mixer_t {
     bool ordered;
     pl_mixer_job retiring[PL_RENDERER_MIXER_MAX_IN_FLIGHT];
     int num_retiring;
+    // Fixed job record pool. Each admitted request (active or retiring) holds
+    // one record, so PL_RENDERER_MIXER_MAX_IN_FLIGHT records bound it.
+    struct pl_mixer_job_t jobs[PL_RENDERER_MIXER_MAX_IN_FLIGHT];
     uint64_t epoch;
     bool have_epoch, active, submitted;
     const struct pl_custom_lut *target_lut;
@@ -6697,6 +6701,15 @@ static atomic_uint_fast64_t mixer_identity = 1;
 static uint64_t mixer_next_identity(void)
 {
     return atomic_fetch_add_explicit(&mixer_identity, 1, memory_order_relaxed);
+}
+pl_static_assert(PL_MIXER_JOB_MAX_FRAMES == MAX_MIX_FRAMES);
+static pl_mixer_job mixer_free_job(pl_renderer_mixer m)
+{
+    for (int i = 0; i < PL_ARRAY_SIZE(m->jobs); i++) {
+        if (!m->jobs[i].mixer)
+            return &m->jobs[i];
+    }
+    return NULL;
 }
 static void mixer_lease(void *priv)
 {
@@ -6863,8 +6876,10 @@ enum pl_mixer_status pl_renderer_mixer_begin(pl_renderer_mixer m,
     // Ordered completion: earlier jobs' leases do not block the next request;
     // the GPU orders reuse of their images. Their count is bounded.
     if (m->active || (!m->ordered && m->leases)) return PL_MIXER_BUSY;
-    if (m->ordered && (m->num_retiring >= PL_RENDERER_MIXER_MAX_IN_FLIGHT ||
-                       (uint32_t) m->num_retiring >= m->requirements.max_in_flight))
+    // Every job record is held by a request still running: the pool is
+    // exhausted. Report BUSY at once; never wait for one to retire.
+    if (!mixer_free_job(m)) return PL_MIXER_BUSY;
+    if (m->ordered && (uint32_t) m->num_retiring >= m->requirements.max_in_flight)
         return PL_MIXER_BUSY;
     if (!mixer_target_configuration_matches(m, target)) return PL_MIXER_INVALID;
     pl_renderer_preparation p = m->graph;
@@ -6915,6 +6930,7 @@ enum pl_mixer_status pl_renderer_mixer_begin(pl_renderer_mixer m,
     }
     for (int i = 0; i < images->num_frames; i++) {
         if (slots[i] < 0) {
+            // A miss slot is chosen by passing preflight; it needs no second one.
             for (int j = 0; j < p->num_sources; j++) {
                 if (used[j]) continue;
                 if (preflight_image(p->sources[j], images->frames[i], target,
@@ -6922,8 +6938,9 @@ enum pl_mixer_status pl_renderer_mixer_begin(pl_renderer_mixer m,
                     slots[i] = j; used[j] = true; break;
                 }
             }
+            if (slots[i] < 0) return PL_MIXER_INVALID;
+            continue;
         }
-        if (slots[i] < 0) return PL_MIXER_INVALID;
         enum pl_renderer_prepare_result result = preflight_image(p->sources[slots[i]],
             images->frames[i], target, images->signatures[i]);
         if (result != PL_RENDERER_PREPARE_OK) return mixer_prepare_status(result);
@@ -6970,7 +6987,7 @@ enum pl_mixer_status pl_renderer_mixer_submit(pl_renderer_mixer m)
     if (!m || !m->active || m->submitted)
         return PL_MIXER_INVALID;
     m->submitted = true;
-    m->status = pl_mixer_submit(m->mixer, &m->request, &m->job);
+    m->status = pl_mixer_submit(m->mixer, &m->request, mixer_free_job(m), &m->job);
     return m->status;
 }
 enum pl_mixer_status pl_renderer_mixer_poll(pl_renderer_mixer m)
@@ -7043,11 +7060,14 @@ enum pl_mixer_status pl_renderer_mixer_finish(pl_renderer_mixer m, const struct 
     if (!acquire_frame(&access, &access.target, &access.acquired.target)) {
         pass_uninit(&access); return PL_MIXER_FAILED;
     }
-    // Recheck acquisition changes before output GPU work.
-    if (!mixer_target_matches(m, &access.target)) {
-        pass_uninit(&access); return PL_MIXER_INVALID;
+    // Recheck acquisition changes before output GPU work. Without an acquire
+    // callback the target is unchanged and the checks above still hold.
+    if (target->acquire) {
+        if (!mixer_target_matches(m, &access.target)) {
+            pass_uninit(&access); return PL_MIXER_INVALID;
+        }
+        result = mixer_output(m, &access.target, false);
     }
-    result = mixer_output(m, &access.target, false);
     if (result == PL_RENDERER_PREPARE_OK) result = mixer_output(m, &access.target, true);
     pass_uninit(&access);
     if (result != PL_RENDERER_PREPARE_OK) return mixer_prepare_status(result);

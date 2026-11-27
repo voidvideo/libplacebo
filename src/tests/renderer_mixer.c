@@ -286,10 +286,11 @@ static void run(pl_gpu gpu, pl_mixer_registry registry, bool linear, bool lut)
     pl_renderer_destroy(&rr);
 }
 // Ordered completion: a submitted request is consumed at once, the next
-// request begins while earlier GPU work still runs (bounded by max_in_flight),
-// retire releases finished work and counts failures after submission, and
-// destroy waits for retire.
-static void run_ordered(pl_gpu gpu, pl_mixer_registry registry)
+// request begins while earlier GPU work still runs (bounded by max_in_flight,
+// or by the renderer mixer's job record pool when the implementation admits
+// more), retire releases finished work and counts failures after submission,
+// and destroy waits for retire.
+static void run_ordered(pl_gpu gpu, pl_mixer_registry registry, uint32_t max_in_flight)
 {
     struct source counters[2] = {0};
     pl_tex textures[2]; struct pl_frame sources[2];
@@ -318,7 +319,10 @@ static void run_ordered(pl_gpu gpu, pl_mixer_registry registry)
     struct pl_renderer_snapshot snapshot = {.params = &params, .owner = &owner,
         .retain = retain, .release = release, .mode = PL_RENDERER_PREPARE_ASYNC};
     struct blend_stats stats = {0};
-    struct blend_config settings = {.domain = PL_MIXER_COLOR_COMPLETED, .gain = 1, .stats = &stats, .ordered = true};
+    struct blend_config settings = {.domain = PL_MIXER_COLOR_COMPLETED, .gain = 1, .stats = &stats,
+                                    .ordered = true, .max_in_flight = max_in_flight};
+    const int limit = !max_in_flight ? 2 : max_in_flight < PL_RENDERER_MIXER_MAX_IN_FLIGHT
+                    ? (int) max_in_flight : PL_RENDERER_MIXER_MAX_IN_FLIGHT;
     struct pl_mixer_config config = {.revision = 1, .data = &settings, .size = sizeof(settings)};
     pl_mixer mixer = NULL;
     REQUIRE(pl_mixer_create(registry, "test.vulkan-blend", gpu, &config, &mixer) == PL_MIXER_OK);
@@ -337,16 +341,21 @@ static void run_ordered(pl_gpu gpu, pl_mixer_registry registry)
     // the output is the blend (ordered by the GPU, not by a CPU wait).
     stats.hold = true;
     uint32_t failed = 0;
-    for (int n = 1; n <= 2; n++) {
-        const double t = n * .25;
+    for (int n = 1; n <= limit; n++) {
+        const double t = n / (limit + 1.0);
         REQUIRE(pl_renderer_mixer_begin(m, &mix, times, t, 1, &target) == PL_MIXER_OK);
         REQUIRE(pl_renderer_mixer_submit(m) == PL_MIXER_SUBMITTED);
         REQUIRE(pl_renderer_mixer_finish(m, &target) == PL_MIXER_OK);
         pixels(gpu, output, .15f, .35f, t, false, 1, NULL);
         REQUIRE(pl_renderer_mixer_retire(m, &failed) == PL_MIXER_SUBMITTED && !failed);
     }
-    // max_in_flight (2) submitted requests still run: the next begin waits.
+    // The limit's submitted requests still run: begin reports BUSY at once,
+    // admits nothing and submits nothing.
+    const unsigned submissions = stats.submissions;
+    const int acquired = counters[0].acquired;
     REQUIRE(pl_renderer_mixer_begin(m, &mix, times, .75, 1, &target) == PL_MIXER_BUSY);
+    REQUIRE(pl_renderer_mixer_submit(m) == PL_MIXER_INVALID);
+    REQUIRE(stats.submissions == submissions && counters[0].acquired == acquired);
     REQUIRE(pl_renderer_mixer_destroy(&m) == PL_MIXER_BUSY);
     stats.hold = false;
     pl_clock_t start = pl_clock_now();
@@ -403,7 +412,8 @@ int main(int argc, char **argv)
     REQUIRE(pl_mixer_register(registry, module.mixers) == PL_MIXER_OK);
     for (int linear = 0; linear < 2; linear++)
         for (int lut = 0; lut < 2; lut++) run(vk->gpu, registry, linear, lut);
-    run_ordered(vk->gpu, registry);
+    run_ordered(vk->gpu, registry, 0); // the implementation's max_in_flight (2)
+    run_ordered(vk->gpu, registry, 2 * PL_RENDERER_MIXER_MAX_IN_FLIGHT); // the job pool
     REQUIRE(pl_mixer_unregister(registry, module.mixers->id) == PL_MIXER_OK);
     REQUIRE(pl_mixer_registry_destroy(&registry) == PL_MIXER_OK);
     pl_vulkan_destroy(&vk); pl_log_destroy(&log);
