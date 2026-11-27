@@ -514,9 +514,12 @@ PL_API void pl_vulkan_swapchain_set_present_trace(pl_swapchain sw,
 
 
 
-// Optional per-present diagnostic stage timestamps. Supported stages are reported
-// even when a requested stage is unavailable (timestamp == 0). Configure only
-// between swapchain calls. The callback must not block or re-enter libplacebo.
+// Optional per-present queue-operations-end timestamp
+// (VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT): one event per completed
+// present, reported from pl_swapchain_poll_present_feedback while it holds the
+// swapchain lock. `supported_stages` lists the surface's queryable stages; an
+// unavailable stage reports timestamp == 0. Configure only between swapchain
+// calls. The callback must not block or re-enter libplacebo.
 struct pl_vulkan_present_stage_trace {
     uint64_t token, present_id;
     VkPresentStageFlagsEXT supported_stages;
