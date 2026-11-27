@@ -25,7 +25,7 @@ PL_API_BEGIN
 
 // External implementations use the same libplacebo ABI as their host. This
 // additional version covers the callback table, not an ABI-independent GPU SDK.
-#define PL_MIXER_ABI_VERSION 4
+#define PL_MIXER_ABI_VERSION 3
 
 typedef struct pl_mixer_t *pl_mixer;
 
