@@ -1944,6 +1944,7 @@ static void test_linear_cache(pl_gpu gpu, bool hdr, bool lut, bool overlay, bool
     REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = output, .ptr = direct)));
     for (int i = 0; i < N*N*4; i++) REQUIRE(fabsf(cached[i] - direct[i]) < .003f);
     pl_renderer_prepare_destroy(&preparation);
+#ifdef PL_HAVE_LCMS
     if (overlay) {
         // The same source overlay must enter target ICC exactly once in both
         // paths, before the display LUT. Reusing its signature must be safe.
@@ -1963,6 +1964,10 @@ static void test_linear_cache(pl_gpu gpu, bool hdr, bool lut, bool overlay, bool
         pl_renderer_prepare_destroy(&preparation);
         pl_icc_close(&icc);
     }
+#else
+    if (overlay)
+        printf("Skipping overlay ICC preparation: LittleCMS support not built\n");
+#endif
     pl_renderer_destroy(&prepared); pl_renderer_destroy(&ordinary);
     REQUIRE(owner->refs == 1); free(owner);
     for (int i = 0; i < 2; i++) pl_tex_destroy(gpu, &textures[i]);
