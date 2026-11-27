@@ -311,7 +311,6 @@ PL_API void pl_dispatch_description_destroy(pl_dispatch_description *description
 PL_API enum pl_pass_prepare_result pl_dispatch_prepare_submit(
     pl_dispatch_description *description, pl_dispatch_preparation *out);
 PL_API enum pl_pass_prepare_state pl_dispatch_prepare_poll(pl_dispatch_preparation request);
-PL_API enum pl_pass_prepare_phase pl_dispatch_prepare_failure_phase(pl_dispatch_preparation request);
 PL_API const char *pl_dispatch_prepare_error(pl_dispatch_preparation request);
 PL_API void pl_dispatch_prepare_cancel(pl_dispatch_preparation request);
 PL_API void pl_dispatch_prepare_release(pl_dispatch_preparation *request);

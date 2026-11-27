@@ -1,6 +1,6 @@
 #include "utils.h"
 #include <assert.h>
-#include <libplacebo/utils/frame_queue.h>
+#include "utils/frame_queue_internal.h"
 
 static bool map(pl_gpu gpu, pl_tex *tex, const struct pl_source_frame *src,
                 struct pl_frame *out)

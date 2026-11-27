@@ -26,6 +26,7 @@
 #include "gpu.h"
 
 #include <libplacebo/shaders.h>
+#include <libplacebo/shaders/colorspace.h>
 
 // This represents an identifier (e.g. name of function, uniform etc.) for
 // a shader resource. Not human-readable.
@@ -235,6 +236,14 @@ void sh_color_transform(pl_shader sh, const pl_transform3x3 *transform);
 void sh_color_matrix(pl_shader sh, pl_matrix3x3 matrix);
 void sh_color_transform_flush(pl_shader sh);
 
+// Pure representation conversion, without clipping, tone or gamut mapping.
+// Adjacent linear matrices are composed on the CPU. Matching domains emit
+// nothing. Input/output descriptors are borrowed for this call. Transfer
+// decode/encode only, with linear light at libplacebo's absolute scale
+// (1 = PL_COLOR_SDR_WHITE). Used by the renderer and color mapping.
+void pl_shader_color_convert_ex(pl_shader sh, const struct pl_color_domain *src,
+                                const struct pl_color_domain *dst);
+
 // Underlying function for appending text to a shader
 #define sh_append(sh, buf, ...) \
     do { \
@@ -245,13 +254,6 @@ void sh_color_transform_flush(pl_shader sh);
 #define sh_append_str(sh, buf, str) \
     ((buf) == SH_BUF_BODY ? sh_color_transform_flush(sh) : (void) 0, \
      pl_str_builder_str((sh)->buffers[buf], str))
-
-// Append text BY REFERENCE. Only the pointer is recorded, so the caller must
-// guarantee the text is immutable and outlives every pass generated from it --
-// see `pl_custom_shader.static_text`, which is the only thing that sets this.
-#define sh_append_const_str(sh, buf, str) \
-    ((buf) == SH_BUF_BODY ? sh_color_transform_flush(sh) : (void) 0, \
-     pl_str_builder_const_str((sh)->buffers[buf], str))
 
 #define GLSLP(...) sh_append(sh, SH_BUF_PRELUDE, __VA_ARGS__)
 #define GLSLH(...) sh_append(sh, SH_BUF_HEADER, __VA_ARGS__)

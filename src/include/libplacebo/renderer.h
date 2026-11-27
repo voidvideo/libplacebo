@@ -1007,13 +1007,11 @@ enum pl_renderer_prepare_result {
     PL_RENDERER_PREPARE_FAILED,
 };
 
-// Describe only: no GPU resource allocation, compilation, dispatch, ordinary hook
-// invocation or reset. Source/target textures are read for metadata on this
-// caller only and are not retained. ASYNC collects the complete selected path;
-// SYNC retains the snapshot without describing ordinary callbacks.
-PL_API enum pl_renderer_prepare_result pl_renderer_describe_image(
-    pl_renderer renderer, const struct pl_frame *image, const struct pl_frame *target,
-    const struct pl_renderer_snapshot *snapshot, pl_renderer_preparation *out);
+// Description (pl_renderer_describe_image_mix below) is describe only: no GPU
+// resource allocation, compilation, dispatch, ordinary hook invocation or
+// reset. Source/target textures are read for metadata on this caller only and
+// are not retained. ASYNC collects the complete selected path; SYNC retains the
+// snapshot without describing ordinary callbacks.
 // Stage candidate-owned resources and submit asynchronous pass preparation.
 // SYNC submission marks the handle ready without compiling or rendering.
 // Worker capacity is temporary backpressure, not a failed candidate. Poll
@@ -1028,8 +1026,9 @@ PL_API enum pl_pass_prepare_state pl_renderer_prepare_poll(pl_renderer_preparati
 PL_API enum pl_renderer_prepare_mode pl_renderer_prepare_mode(pl_renderer_preparation preparation);
 PL_API const char *pl_renderer_prepare_error(pl_renderer_preparation preparation);
 PL_API void pl_renderer_prepare_destroy(pl_renderer_preparation *preparation);
-// For ASYNC handles, preflight reconstructs the selected graph and compares every exact
-// pass before execution can begin. render_prepared performs that preflight
+// For ASYNC handles, preflight (pl_renderer_preflight_image_mix below)
+// reconstructs the selected graph and checks every exact pass identity before
+// execution can begin. pl_render_image_mix_prepared performs that preflight
 // itself, then executes only through retained prepared entries. The snapshot
 // and runtime hook inputs must remain unchanged throughout the call. No frame
 // acquire/release callbacks run during description or standalone preflight.
@@ -1039,12 +1038,6 @@ PL_API void pl_renderer_prepare_destroy(pl_renderer_preparation *preparation);
 // frames return INVALID). Acquired frames are released on success and failure.
 // Temporal sources are acquired/released sequentially; cached sources need no
 // acquisition. SYNC handles follow ordinary renderer callback behavior.
-PL_API enum pl_renderer_prepare_result pl_renderer_preflight_image(
-    pl_renderer_preparation preparation, const struct pl_frame *image,
-    const struct pl_frame *target);
-PL_API enum pl_renderer_prepare_result pl_render_image_prepared(
-    pl_renderer_preparation preparation, const struct pl_frame *image,
-    const struct pl_frame *target);
 
 // Describe an ASYNC graph with diagnostic observation at ordinary image hook
 // stages. Zero preserves the normal graph. Requested stages are materialized
@@ -1053,10 +1046,6 @@ PL_API enum pl_renderer_prepare_result pl_render_image_prepared(
 // Capturing inhibits fusion at the requested boundaries and adds GPU work.
 // Intermediate float32 storage can change final quantization by rounding.
 // disable_fbos is incompatible and returns UNSUPPORTED.
-PL_API enum pl_renderer_prepare_result pl_renderer_describe_image_capture(
-    pl_renderer renderer, const struct pl_frame *image, const struct pl_frame *target,
-    const struct pl_renderer_snapshot *snapshot, enum pl_hook_stage stages,
-    pl_renderer_preparation *out);
 PL_API enum pl_renderer_prepare_result pl_renderer_describe_image_mix_capture(
     pl_renderer renderer, const struct pl_frame_mix *images, const struct pl_frame *target,
     const struct pl_renderer_snapshot *snapshot, enum pl_hook_stage stages,
@@ -1070,9 +1059,6 @@ PL_API enum pl_renderer_prepare_result pl_renderer_describe_image_mix_capture(
 // frame have no observation. Call again on a fresh source frame if needed.
 // Observation storage still belongs to `capture`; complete its readback before
 // executing it again. Subsequent ordinary rendering may use `active` immediately.
-PL_API enum pl_renderer_prepare_result pl_render_image_prepared_capture(
-    pl_renderer_preparation capture, pl_renderer_preparation active,
-    const struct pl_frame *image, const struct pl_frame *target);
 PL_API enum pl_renderer_prepare_result pl_render_image_mix_prepared_capture(
     pl_renderer_preparation capture, pl_renderer_preparation active,
     const struct pl_frame_mix *images, const struct pl_frame *target);

@@ -2499,13 +2499,6 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
     GLSL("}\n");
 }
 
-void pl_shader_color_convert(pl_shader sh, const struct pl_color_space *src,
-                              const struct pl_color_space *dst)
-{
-    pl_shader_color_convert_ex(sh, &(struct pl_color_domain) {.color = *src},
-                                   &(struct pl_color_domain) {.color = *dst});
-}
-
 // JzAzBz's modified XYZ and LMS transforms, precomposed for linear BT.2020.
 // RGB basis changes are composed on the CPU, so each direction emits one
 // matrix multiply around the nonlinear JzAzBz transfer.

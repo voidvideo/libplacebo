@@ -236,8 +236,6 @@ enum pl_queue_plan_mode {
     PL_QUEUE_PLAN_NEAREST,
     PL_QUEUE_PLAN_OVERSAMPLE,
     PL_QUEUE_PLAN_TEMPORAL,
-    PL_QUEUE_PLAN_LAST_DUE,
-    PL_QUEUE_PLAN_PREFIX,
 };
 
 struct pl_queue_plan_info {
@@ -269,12 +267,6 @@ struct pl_queue_plan_sample {
     bool complete; // source references available; not GPU completion
 };
 
-// Does not pull, map, cull, update estimates/hysteresis, or change queue target.
-// Params are copied; timeout/get_frame/priv are not used. On EMPTY/BOOTSTRAP/ERROR,
-// *out_plan is NULL. A pending plan freezes the support rule, not its current
-// available members. Re-inspection does not commit any selection transition.
-PL_API enum pl_queue_plan_status pl_queue_plan_inspect(pl_queue queue,
-    const struct pl_queue_params *params, pl_queue_plan *out_plan);
 PL_API const struct pl_queue_plan_info *pl_queue_plan_get_info(pl_queue_plan plan);
 
 // Authoritative selection cadence, in source-timeline seconds. For interlaced
@@ -284,18 +276,12 @@ PL_API const struct pl_queue_plan_info *pl_queue_plan_get_info(pl_queue_plan pla
 enum pl_queue_plan_intent {
     PL_QUEUE_PLAN_INTENT_DEFAULT = 0, // existing kernel/threshold selection
     PL_QUEUE_PLAN_INTENT_SINGLE,      // one nearest sample, no interpolation
-    PL_QUEUE_PLAN_INTENT_LAST_DUE,    // one last sample at or before the target
-    PL_QUEUE_PLAN_INTENT_PREFIX,      // available prefix starting at last-due
 };
 
 struct pl_queue_plan_cadence {
     float source_duration;
     float output_duration;
     enum pl_queue_plan_intent intent;
-    // PREFIX maximum exposure, not a required minimum. The actual nonempty
-    // membership is frozen on the first bound observation; later publication
-    // may complete its references but does not add exposed samples.
-    int max_entries;
 };
 
 // Opt-in preparation for a caller which already owns cadence. Uses the existing
@@ -382,8 +368,8 @@ PL_API bool pl_queue_peek(pl_queue queue, int idx, struct pl_source_frame *out);
 // This is intended for callers that want to drive their own frame selection
 // (custom mixer, cadence-locked playback, motion compensation) instead of
 // using `pl_queue_update`. Walk the queue with `pl_queue_peek_mapped(idx, ...)`,
-// pick the frame you want, render it via `pl_render_image`. Use
-// `pl_queue_advance` to control culling on your own schedule.
+// pick the frame you want, render it via `pl_render_image`. Culling still
+// follows `pl_queue_update` or plan consumption.
 //
 // Note: triggers GPU upload of the frame's textures via the source's `map`
 // callback, identical to the upload path used internally by `pl_queue_update`.
@@ -393,15 +379,6 @@ PL_API bool pl_queue_peek(pl_queue queue, int idx, struct pl_source_frame *out);
 // internal locks protect the call, not use of the returned frame afterward.
 PL_API bool pl_queue_peek_mapped(pl_queue queue, int idx, struct pl_frame *out);
 
-// Cull frames from the queue whose pts is <= `pts`, keeping the most recent
-// past frame as idx 0 (matching the invariant of `pl_queue_update`'s internal
-// advance logic). This is the cull half of `pl_queue_update` exposed without
-// the selection/interpolation logic.
-//
-// Use this in conjunction with `pl_queue_peek_mapped` to implement custom
-// mixers: peek to inspect/render frames, advance to release frames you no
-// longer need.
-PL_API void pl_queue_advance(pl_queue queue, double pts);
 
 PL_API_END
 

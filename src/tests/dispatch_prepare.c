@@ -671,48 +671,6 @@ static void test_finish_compute(pl_gpu gpu, pl_dispatch dp)
     pl_tex_destroy(gpu, &output);
 }
 
-static pl_shader static_color(pl_dispatch dp, const char *text)
-{
-    pl_shader sh = pl_dispatch_begin(dp);
-    REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
-        .body = text, .output = PL_SHADER_SIG_COLOR, .static_text = true,
-    }));
-    return sh;
-}
-
-static void test_static_text(pl_gpu gpu, pl_dispatch dp, pl_tex output)
-{
-    static const char first[] = "color = vec4(0.5, 0, 0, 1);";
-    static const char second[] = "color = vec4(0.5, 0, 0, 1);";
-    REQUIRE(&first[0] != &second[0]);
-    describe_only = forbid_compile = true;
-    pl_shader sh = static_color(dp, first);
-    pl_dispatch_description desc = NULL;
-    REQUIRE(pl_dispatch_describe_finish(dp, pl_dispatch_params(.shader = &sh),
-                                        &output->params, &desc) == PL_DISPATCH_OK);
-    describe_only = forbid_compile = false;
-    pl_dispatch_preparation request = prepare(&desc);
-    pl_dispatch_prepared pass = take(&request);
-    int before_compile = atomic_load(&translations), before_pipeline = atomic_load(&pipelines);
-    forbid_compile = true;
-    // The pass signature identifies static text by its address, so equal
-    // text behind another pointer is a different prepared identity.
-    sh = static_color(dp, second);
-    REQUIRE(pl_dispatch_finish_prepared(dp, pass,
-        pl_dispatch_params(.shader = &sh, .target = output)) == PL_DISPATCH_NOT_READY);
-    sh = static_color(dp, first);
-    REQUIRE(pl_dispatch_finish_prepared(dp, pass,
-        pl_dispatch_params(.shader = &sh, .target = output)) == PL_DISPATCH_OK);
-    forbid_compile = false;
-    uint8_t actual[64];
-    read_pixels(gpu, output, actual);
-    REQUIRE(abs((int) actual[0] - 128) <= 1);
-    REQUIRE(actual[1] == 0 && actual[2] == 0 && actual[3] == 255);
-    REQUIRE(atomic_load(&translations) == before_compile);
-    REQUIRE(atomic_load(&pipelines) == before_pipeline);
-    pl_dispatch_prepared_destroy(&pass);
-}
-
 static void test_failure(pl_dispatch dp, pl_tex target)
 {
     describe_only = forbid_compile = true;
@@ -774,7 +732,6 @@ int main(void)
     test_explicit_arrays(gpu, dp);
     test_cancel_and_retry(dp);
     test_finish_compute(gpu, dp);
-    test_static_text(gpu, dp, output);
     test_vertex_and_gc(gpu, dp, reference, output);
     test_failure(dp, output);
     test_gpu_less_vertex(gpu, dp, output);

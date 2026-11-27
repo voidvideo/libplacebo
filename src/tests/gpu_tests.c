@@ -1518,6 +1518,14 @@ static pl_shader color_test_constant(pl_dispatch dp, const float pixel[4])
     return sh;
 }
 
+// Conversion-only between two native color spaces.
+static void color_test_convert(pl_shader sh, const struct pl_color_space *src,
+                               const struct pl_color_space *dst)
+{
+    pl_shader_color_convert_ex(sh, &(struct pl_color_domain) {.color = *src},
+                               &(struct pl_color_domain) {.color = *dst});
+}
+
 static void pl_color_pipeline_tests(pl_gpu gpu)
 {
     pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
@@ -1667,17 +1675,17 @@ static void pl_color_pipeline_tests(pl_gpu gpu)
     const struct pl_color_space saved_linear = hdr_linear, saved_pq = pq;
     const float bright[4] = {4.0f, 2.0f, 1.0f, 1.0f};
     sh = color_test_constant(dp, bright);
-    pl_shader_color_convert(sh, &hdr_linear, &pq);
+    color_test_convert(sh, &hdr_linear, &pq);
     REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = target_tex)));
     color_test_read(gpu, target_tex, actual);
     for (int c = 0; c < 3; c++)
         REQUIRE_FEQ(actual[c], pl_hdr_rescale(PL_HDR_NORM, PL_HDR_PQ, bright[c]), 2e-4);
     sh = color_test_constant(dp, bright);
-    pl_shader_color_convert(sh, &hdr_linear, &pq);
-    pl_shader_color_convert(sh, &pq, &hdr_linear);
+    color_test_convert(sh, &hdr_linear, &pq);
+    color_test_convert(sh, &pq, &hdr_linear);
     // Also exercise a real RGB basis conversion in both directions.
-    pl_shader_color_convert(sh, &hdr_linear, &linear);
-    pl_shader_color_convert(sh, &linear, &hdr_linear);
+    color_test_convert(sh, &hdr_linear, &linear);
+    color_test_convert(sh, &linear, &hdr_linear);
     REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = target_tex)));
     color_test_read(gpu, target_tex, actual);
     for (int c = 0; c < 4; c++)
@@ -1817,7 +1825,7 @@ static void pl_color_pipeline_tests(pl_gpu gpu)
                 struct pl_color_repr decoded = repr;
                 pl_shader_decode_color(sh, &decoded, NULL);
                 if (!merged) sh_color_transform_flush(sh);
-                pl_shader_color_convert(sh, &src, &dst);
+                color_test_convert(sh, &src, &dst);
                 if (!merged) sh_color_transform_flush(sh);
                 pl_shader_encode_color(sh, &repr);
                 REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = target_tex)));

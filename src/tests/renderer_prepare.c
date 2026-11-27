@@ -1,6 +1,6 @@
 #include "vulkan/gpu.h"
 #include <libplacebo/vulkan.h>
-#include <libplacebo/renderer.h>
+#include "renderer.h"
 #include <libplacebo/shaders/custom.h>
 #include <libplacebo/shaders/icc.h>
 #include "utils.h"
@@ -251,7 +251,7 @@ static enum pl_dispatch_result sample_override(void *priv, pl_shader sh,
     if (owner->sampler_mode == 3)
         return PL_DISPATCH_FAILED;
     if (owner->sampler_mode == 5)
-        return pl_shader_sample_polar_cached(sh, src, params)
+        return pl_shader_sample_polar(sh, src, params)
             ? PL_DISPATCH_OK : PL_DISPATCH_FAILED;
     REQUIRE(!params->no_compute);
     return pl_shader_sample_custom(sh, src, PL_TEX_SAMPLE_LINEAR, &(struct pl_custom_shader) {

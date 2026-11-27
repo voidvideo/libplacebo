@@ -30,6 +30,9 @@ pl_shader pl_dispatch_begin_ex(pl_dispatch dp, bool unique);
 // This is a private API because it's sort of clunky/stateful.
 void pl_dispatch_mark_dynamic(pl_dispatch dp, bool dynamic);
 
+// Phase in which a failed dispatch preparation stopped. Used by the tests.
+enum pl_pass_prepare_phase pl_dispatch_prepare_failure_phase(pl_dispatch_preparation request);
+
 // Internal read-only description for renderer preflight diagnostics.
 const struct pl_pass_params *pl_dispatch_prepared_params(pl_dispatch_prepared prepared);
 

@@ -24,7 +24,7 @@
 #include "dispatch.h"
 #include "frame_mixer_job.h"
 
-#include <libplacebo/renderer.h>
+#include "renderer.h"
 
 struct cached_frame {
     uint64_t signature;

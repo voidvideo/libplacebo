@@ -91,7 +91,8 @@ static void color_transform_tests(pl_log log, pl_gpu gpu)
     src.transfer = dst.transfer = PL_COLOR_TRC_LINEAR;
     dst.primaries = PL_COLOR_PRIM_BT_2020;
     pl_shader_decode_color(sh, &repr, NULL);
-    pl_shader_color_convert(sh, &src, &dst);
+    pl_shader_color_convert_ex(sh, &(struct pl_color_domain) {.color = src},
+                               &(struct pl_color_domain) {.color = dst});
     repr.sys = PL_COLOR_SYSTEM_BT_601;
     repr.levels = PL_COLOR_LEVELS_LIMITED;
     pl_shader_encode_color(sh, &repr);

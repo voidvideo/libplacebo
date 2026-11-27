@@ -22,7 +22,7 @@
 #include "log.h"
 #include "pl_thread.h"
 
-#include <libplacebo/utils/frame_queue.h>
+#include "frame_queue_internal.h"
 
 struct cache_entry {
     pl_tex tex[4];
@@ -1154,41 +1154,12 @@ bool pl_queue_peek_mapped(pl_queue p, int idx, struct pl_frame *out)
     return ok;
 }
 
-void pl_queue_advance(pl_queue p, double pts)
-{
-    pl_mutex_lock(&p->lock_strong);
-    pl_mutex_lock(&p->lock_weak);
-    p->policy_revision++;
-    clear_plan_demand(p);
-
-    int culled = 0;
-    for (int i = 1; i < p->queue.num; i++) {
-        if (p->queue.elem[i]->pts <= pts) {
-            entry_cull(p, p->queue.elem[i - 1], true);
-            culled++;
-        }
-    }
-    PL_ARRAY_REMOVE_RANGE(p->queue, 0, culled);
-
-    // pl_queue_push_block waits for this condition whenever the prefetch
-    // window is full. Custom cadence drivers use pl_queue_advance instead of
-    // pl_queue_update, so advancing must provide the same producer wakeup as
-    // the normal update path after it frees queue capacity.
-    if (culled)
-        pl_cond_signal(&p->wakeup);
-
-    pl_mutex_unlock(&p->lock_weak);
-    pl_mutex_unlock(&p->lock_strong);
-}
-
 struct pl_queue_plan_t {
     pl_queue queue;
     struct pl_queue_plan_info info;
     struct selection_timing timing;
     int next_threshold;
     enum pl_queue_plan_intent intent;
-    int max_entries;
-    PL_ARRAY(uint64_t) members;
     bool consumed;
     int first_index, last_index;
     PL_ARRAY(struct pl_queue_plan_sample) samples;
@@ -1216,8 +1187,8 @@ static enum pl_queue_plan_status plan_check_locked(pl_queue_plan plan)
 
     // Ordinary nearest/oversample/interpolate expire the terminal hold at EOF.
     // Missing future input alone does not expire a usable partial mix. Preserve
-    // the ordinary PTS-zero still-image exception and custom selection intents.
-    if (p->eof && info->mode <= PL_QUEUE_PLAN_TEMPORAL) {
+    // the ordinary PTS-zero still-image exception.
+    if (p->eof) {
         double last_pts = p->queue.elem[p->queue.num - 1]->pts;
         if (last_pts && info->pts >= last_pts + info->frame_duration)
             return PL_QUEUE_PLAN_EOF;
@@ -1233,22 +1204,7 @@ static enum pl_queue_plan_status plan_check_locked(pl_queue_plan plan)
 
     int last = first;
     bool complete = true;
-    if (info->mode == PL_QUEUE_PLAN_LAST_DUE || info->mode == PL_QUEUE_PLAN_PREFIX) {
-        if (!plan->members.num) {
-            last = info->mode == PL_QUEUE_PLAN_PREFIX ?
-                first + PL_MIN(plan->max_entries, p->queue.num - first) - 1 : first;
-            for (int i = first; i <= last; i++)
-                PL_ARRAY_APPEND(plan, plan->members, p->queue.elem[i]->signature);
-        } else {
-            last = first + plan->members.num - 1;
-            if (last >= p->queue.num)
-                return PL_QUEUE_PLAN_STALE;
-            for (int i = first; i <= last; i++) {
-                if (p->queue.elem[i]->signature != plan->members.elem[i - first])
-                    return PL_QUEUE_PLAN_STALE;
-            }
-        }
-    } else if (info->mode == PL_QUEUE_PLAN_TEMPORAL) {
+    if (info->mode == PL_QUEUE_PLAN_TEMPORAL) {
         while (last + 1 < p->queue.num && p->queue.elem[last + 1]->pts <= info->max_pts)
             last++;
         // Match interpolate(): return the visible mix already available
@@ -1371,8 +1327,7 @@ enum pl_queue_plan_status pl_queue_plan_prepare(pl_queue p,
     if (!isfinite(cadence->source_duration) || cadence->source_duration < 0 ||
         !isfinite(cadence->output_duration) || cadence->output_duration < 0)
         return PL_QUEUE_PLAN_ERROR;
-    if (cadence->intent < PL_QUEUE_PLAN_INTENT_DEFAULT || cadence->intent > PL_QUEUE_PLAN_INTENT_PREFIX ||
-        (cadence->intent == PL_QUEUE_PLAN_INTENT_PREFIX && cadence->max_entries <= 0))
+    if (cadence->intent < PL_QUEUE_PLAN_INTENT_DEFAULT || cadence->intent > PL_QUEUE_PLAN_INTENT_SINGLE)
         return PL_QUEUE_PLAN_ERROR;
     if (!cadence->source_duration ||
         (!cadence->output_duration && cadence->intent != PL_QUEUE_PLAN_INTENT_SINGLE))
@@ -1383,7 +1338,6 @@ enum pl_queue_plan_status pl_queue_plan_prepare(pl_queue p,
     pl_queue_plan plan = pl_zalloc_ptr(NULL, plan);
     plan->queue = p;
     plan->intent = cadence->intent;
-    plan->max_entries = cadence->max_entries;
     plan->next_threshold = p->threshold_frames;
     enum pl_queue_plan_mode mode = PL_QUEUE_PLAN_NEAREST;
     switch (cadence->intent) {
@@ -1392,8 +1346,6 @@ enum pl_queue_plan_status pl_queue_plan_prepare(pl_queue p,
             p->threshold_frames, settings, &plan->next_threshold);
         break;
     case PL_QUEUE_PLAN_INTENT_SINGLE: break;
-    case PL_QUEUE_PLAN_INTENT_LAST_DUE: mode = PL_QUEUE_PLAN_LAST_DUE; break;
-    case PL_QUEUE_PLAN_INTENT_PREFIX: mode = PL_QUEUE_PLAN_PREFIX; break;
     }
     float normalized_radius = settings->radius *
         fmaxf(1.0f, cadence->output_duration / cadence->source_duration);
@@ -1506,7 +1458,6 @@ enum pl_queue_plan_status pl_queue_plan_consume(pl_queue_plan plan, struct pl_fr
     clear_plan_demand(p);
     p->tmp_sig.num = p->tmp_ts.num = p->tmp_frame.num = 0;
     const bool point_sample = plan->info.mode == PL_QUEUE_PLAN_NEAREST ||
-        plan->info.mode == PL_QUEUE_PLAN_LAST_DUE ||
         (plan->info.mode == PL_QUEUE_PLAN_OVERSAMPLE && plan->first_index == plan->last_index);
     for (int i = plan->first_index; i <= plan->last_index; i++) {
         struct entry *entry = p->queue.elem[i];
