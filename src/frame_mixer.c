@@ -20,92 +20,30 @@
 #include <math.h>
 #include "frame_mixer_job.h"
 
-struct entry {
-    struct pl_mixer_descriptor desc;
-    unsigned instances;
-    struct entry *next;
-};
-struct pl_mixer_registry_t { struct entry *head; };
 struct pl_mixer_t {
-    struct entry *entry;
+    struct pl_mixer_descriptor desc;
     void *instance;
     pl_gpu gpu;
     struct pl_mixer_requirements req;
     unsigned jobs, owners;
 };
 
-pl_mixer_registry pl_mixer_registry_create(void)
-{
-    return calloc(1, sizeof(struct pl_mixer_registry_t));
-}
-enum pl_mixer_status pl_mixer_registry_destroy(pl_mixer_registry *r)
-{
-    if (!r || !*r) return PL_MIXER_INVALID;
-    if ((*r)->head) return PL_MIXER_BUSY;
-    free(*r); *r = NULL;
-    return PL_MIXER_OK;
-}
-static struct entry **find(pl_mixer_registry r, const char *id)
-{
-    struct entry **p = &r->head;
-    while (*p && strcmp((*p)->desc.id, id)) p = &(*p)->next;
-    return p;
-}
-enum pl_mixer_status pl_mixer_register(pl_mixer_registry r,
-                                      const struct pl_mixer_descriptor *d)
-{
-    if (!r || !d || d->abi_version != PL_MIXER_ABI_VERSION ||
-        d->struct_size < sizeof(*d)) return PL_MIXER_UNSUPPORTED;
-    if (!d->id || !*d->id || !d->name || !d->retain || !d->release ||
-        !d->negotiate || !d->create || !d->submit || !d->poll ||
-        !d->release_job || !d->destroy) return PL_MIXER_INVALID;
-    struct entry **p = find(r, d->id);
-    if (*p) return PL_MIXER_INVALID;
-    struct entry *e = calloc(1, sizeof(*e));
-    if (!e) return PL_MIXER_FAILED;
-    e->desc = *d;
-    e->desc.struct_size = sizeof(e->desc);
-    e->desc.retain(e->desc.priv);
-    *p = e;
-    return PL_MIXER_OK;
-}
-enum pl_mixer_status pl_mixer_unregister(pl_mixer_registry r, const char *id)
-{
-    if (!r || !id) return PL_MIXER_INVALID;
-    struct entry **p = find(r, id), *e = *p;
-    if (!e) return PL_MIXER_INVALID;
-    if (e->instances) return PL_MIXER_BUSY;
-    *p = e->next;
-    e->desc.release(e->desc.priv);
-    free(e);
-    return PL_MIXER_OK;
-}
-int pl_mixer_registry_count(pl_mixer_registry r)
-{
-    int count = 0;
-    if (r) for (struct entry *e = r->head; e; e = e->next) count++;
-    return count;
-}
-const struct pl_mixer_descriptor *pl_mixer_registry_get(pl_mixer_registry r, int i)
-{
-    if (!r || i < 0) return NULL;
-    struct entry *e = r->head;
-    while (e && i--) e = e->next;
-    return e ? &e->desc : NULL;
-}
-enum pl_mixer_status pl_mixer_create(pl_mixer_registry r, const char *id,
-    pl_gpu gpu, const struct pl_mixer_config *config, pl_mixer *out)
+enum pl_mixer_status pl_mixer_create(pl_gpu gpu, const struct pl_mixer_descriptor *d,
+                                     pl_mixer *out)
 {
     if (!out) return PL_MIXER_INVALID;
     *out = NULL;
-    if (!r || !id || !gpu || !config || (config->size && !config->data))
-        return PL_MIXER_INVALID;
-    struct entry *e = *find(r, id);
-    if (!e) return PL_MIXER_UNSUPPORTED;
+    if (!gpu || !d) return PL_MIXER_INVALID;
+    if (d->abi_version != PL_MIXER_ABI_VERSION || d->struct_size < sizeof(*d))
+        return PL_MIXER_UNSUPPORTED;
+    if (!d->retain || !d->release || !d->negotiate || !d->create || !d->submit ||
+        !d->poll || !d->release_job || !d->destroy) return PL_MIXER_INVALID;
     pl_mixer m = calloc(1, sizeof(*m));
     if (!m) return PL_MIXER_FAILED;
-    m->entry = e; m->gpu = gpu;
-    enum pl_mixer_status s = e->desc.negotiate(e->desc.priv, gpu, config, &m->req);
+    m->desc = *d;
+    m->desc.struct_size = sizeof(m->desc);
+    m->gpu = gpu;
+    enum pl_mixer_status s = m->desc.negotiate(m->desc.priv, gpu, &m->req);
     if (s != PL_MIXER_OK) goto fail;
     const struct pl_mixer_requirements *q = &m->req;
     bool known_format = false;
@@ -122,9 +60,9 @@ enum pl_mixer_status pl_mixer_create(pl_mixer_registry r, const char *id,
         (q->completion != PL_MIXER_COMPLETION_POLL && q->completion != PL_MIXER_COMPLETION_ORDERED)) {
         s = PL_MIXER_UNSUPPORTED; goto fail;
     }
-    s = e->desc.create(e->desc.priv, gpu, config, q, &m->instance);
+    s = m->desc.create(m->desc.priv, gpu, q, &m->instance);
     if (s != PL_MIXER_OK) goto fail;
-    e->instances++;
+    m->desc.retain(m->desc.priv);
     *out = m;
     return PL_MIXER_OK;
 fail:
@@ -139,8 +77,8 @@ enum pl_mixer_status pl_mixer_destroy(pl_mixer *m)
 {
     if (!m || !*m) return PL_MIXER_INVALID;
     if ((*m)->jobs || (*m)->owners) return PL_MIXER_BUSY;
-    (*m)->entry->desc.destroy((*m)->instance);
-    (*m)->entry->instances--;
+    (*m)->desc.destroy((*m)->instance);
+    (*m)->desc.release((*m)->desc.priv);
     free(*m); *m = NULL;
     return PL_MIXER_OK;
 }
@@ -174,7 +112,7 @@ enum pl_mixer_status pl_mixer_submit(pl_mixer m,
     memcpy(j->frames, p->frames, p->num_frames * sizeof(*p->frames));
     j->params.frames = j->frames;
     p->retain(p->owner);
-    j->status = m->entry->desc.submit(m->instance, &j->params, &j->ticket);
+    j->status = m->desc.submit(m->instance, &j->params, &j->ticket);
     // SUBMITTED is admitted work under the ordered completion model only.
     if (j->status == PL_MIXER_SUBMITTED && m->req.completion != PL_MIXER_COMPLETION_ORDERED)
         j->status = PL_MIXER_INVALID;
@@ -192,7 +130,7 @@ enum pl_mixer_status pl_mixer_poll(pl_mixer_job j)
 {
     if (!j) return PL_MIXER_INVALID;
     if (j->status == PL_MIXER_PENDING || j->status == PL_MIXER_SUBMITTED) {
-        enum pl_mixer_status s = j->mixer->entry->desc.poll(j->mixer->instance, j->ticket);
+        enum pl_mixer_status s = j->mixer->desc.poll(j->mixer->instance, j->ticket);
         // An invalid callback result cannot prove GPU completion. Keep the lease.
         // A submitted job never returns to PENDING.
         const bool ordered = j->mixer->req.completion == PL_MIXER_COMPLETION_ORDERED;
@@ -209,7 +147,7 @@ enum pl_mixer_status pl_mixer_job_destroy(pl_mixer_job *j)
     if (!j || !*j) return PL_MIXER_INVALID;
     if ((*j)->status == PL_MIXER_PENDING || (*j)->status == PL_MIXER_SUBMITTED) return PL_MIXER_BUSY;
     pl_mixer m = (*j)->mixer;
-    m->entry->desc.release_job(m->instance, (*j)->ticket);
+    m->desc.release_job(m->instance, (*j)->ticket);
     (*j)->params.release((*j)->params.owner);
     m->jobs--;
     **j = (struct pl_mixer_job_t) {0};

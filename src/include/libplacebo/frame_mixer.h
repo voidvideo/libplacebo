@@ -25,9 +25,8 @@ PL_API_BEGIN
 
 // External implementations use the same libplacebo ABI as their host. This
 // additional version covers the callback table, not an ABI-independent GPU SDK.
-#define PL_MIXER_ABI_VERSION 3
+#define PL_MIXER_ABI_VERSION 4
 
-typedef struct pl_mixer_registry_t *pl_mixer_registry;
 typedef struct pl_mixer_t *pl_mixer;
 
 enum pl_mixer_status {
@@ -41,9 +40,8 @@ enum pl_mixer_status {
     // GPU-ordered before libplacebo's next use of its images (see submit).
     PL_MIXER_SUBMITTED,
 };
-// How a job reports completion. Implementations declare abi_version 3 and
-// choose the model in their requirements; COMPLETION_POLL (0) keeps the v1
-// completion behaviour.
+// How a job reports completion, chosen in the implementation's requirements.
+// COMPLETION_POLL (0) keeps the v1 completion behaviour.
 enum pl_mixer_completion {
     // OK from poll means GPU complete and every image returned.
     PL_MIXER_COMPLETION_POLL = 0,
@@ -61,14 +59,6 @@ enum pl_mixer_color_domain {
     PL_MIXER_COLOR_LINEAR,
 };
 
-struct pl_mixer_config {
-    uint64_t revision;
-    // Implementation-defined settings matching descriptor.config_schema.
-    // Borrowed for negotiate/create only. The implementation copies retained data.
-    const void *data;
-    size_t size;
-};
-
 struct pl_mixer_requirements {
     enum pl_mixer_backend backend;
     enum pl_mixer_color_domain domain;
@@ -83,7 +73,7 @@ struct pl_mixer_requirements {
     enum pl_handle_type export_handle;
     // Format belongs to the supplied gpu; applies to every input and output.
     pl_fmt format;
-    // The job completion model (abi_version 3).
+    // The job completion model.
     enum pl_mixer_completion completion;
 };
 
@@ -111,26 +101,27 @@ struct pl_mixer_job_params {
     void (*release)(void *owner);
 };
 
+// One implementation, supplied by the application to pl_mixer_create. The
+// application owns implementation discovery, registration and settings;
+// `priv` carries whatever configuration the implementation needs.
 struct pl_mixer_descriptor {
-    uint32_t abi_version;
+    uint32_t abi_version; // PL_MIXER_ABI_VERSION
     size_t struct_size;
-    const char *id;
-    const char *name;
-    const char *config_schema; // optional UTF-8 JSON schema; settings semantics are plugin-owned
+    const char *name; // optional diagnostic label
     void *priv;
-    // Keeps descriptor strings, callbacks and native library mapped. Both
-    // functions are mandatory. Registration holds one reference until unregister.
+    // Keeps priv, callbacks and any native library alive. Both functions are
+    // mandatory. Each created instance holds one reference until destroyed.
     void (*retain)(void *priv);
     void (*release)(void *priv);
 
     // Synchronous capability query; must not allocate shared frame resources.
     enum pl_mixer_status (*negotiate)(void *priv, pl_gpu gpu,
-        const struct pl_mixer_config *, struct pl_mixer_requirements *out);
+        struct pl_mixer_requirements *out);
     // Creates one immutable configured instance. Expensive preparation belongs
     // here; the application invokes this off its render thread. On failure the
     // implementation cleans up and leaves *out NULL. No pending create in v1.
     enum pl_mixer_status (*create)(void *priv, pl_gpu gpu,
-        const struct pl_mixer_config *, const struct pl_mixer_requirements *, void **out);
+        const struct pl_mixer_requirements *, void **out);
     // Job metadata remains valid until release_job. OK means GPU COMPLETE.
     // PENDING means admitted work: *ticket may be NULL if unnecessary.
     // Any other return means no outstanding GPU/resource use and no ticket.
@@ -155,37 +146,16 @@ struct pl_mixer_descriptor {
     void (*destroy)(void *instance);
 };
 
-// Optional dynamic-library discovery convention. Void (or another application)
-// loads the module and resolves PL_MIXER_MODULE_ENTRY. The module rejects an
-// incompatible libplacebo API or mixer ABI; no C++/Rust objects cross this call.
-// The returned array and descriptors remain borrowed while the module is loaded.
-// Registration retains each implementation through its retain/release callbacks.
-// The loader keeps its own module reference until all registrations are removed.
-#define PL_MIXER_MODULE_ENTRY "pl_mixer_module_entry"
-struct pl_mixer_module {
-    size_t struct_size; // caller sets capacity before invoking entry
-    uint32_t num_mixers;
-    const struct pl_mixer_descriptor *mixers;
-};
-typedef enum pl_mixer_status (*pl_mixer_module_entry_fn)(
-    uint32_t libplacebo_api_version, uint32_t mixer_abi_version,
-    struct pl_mixer_module *out);
-
-// All calls for a registry and its instances are caller-serialized. No callbacks
-// run on an implicit worker. The caller chooses the execution thread. Device and
-// queue synchronization still follows the gpu/vulkan API contracts.
-PL_API pl_mixer_registry pl_mixer_registry_create(void);
-// BUSY preserves the registry if registered implementations remain.
-PL_API enum pl_mixer_status pl_mixer_registry_destroy(pl_mixer_registry *registry);
-PL_API enum pl_mixer_status pl_mixer_register(pl_mixer_registry,
-    const struct pl_mixer_descriptor *);
-// BUSY preserves registration while any instance exists.
-PL_API enum pl_mixer_status pl_mixer_unregister(pl_mixer_registry, const char *id);
-PL_API int pl_mixer_registry_count(pl_mixer_registry);
-// Borrowed until unregister. The callback table is copied at registration.
-PL_API const struct pl_mixer_descriptor *pl_mixer_registry_get(pl_mixer_registry, int index);
-PL_API enum pl_mixer_status pl_mixer_create(pl_mixer_registry, const char *id,
-    pl_gpu, const struct pl_mixer_config *, pl_mixer *out);
+// All calls for an instance are caller-serialized. No callbacks run on an
+// implicit worker. The caller chooses the execution thread. Device and queue
+// synchronization still follows the gpu/vulkan API contracts.
+//
+// Negotiates and creates one instance from `descriptor`, which is copied; its
+// priv and callbacks stay borrowed until pl_mixer_destroy. On failure *out is
+// NULL and no reference is held. A different abi_version or a smaller
+// struct_size is UNSUPPORTED; a missing callback is INVALID.
+PL_API enum pl_mixer_status pl_mixer_create(pl_gpu gpu,
+    const struct pl_mixer_descriptor *descriptor, pl_mixer *out);
 PL_API const struct pl_mixer_requirements *pl_mixer_get_requirements(pl_mixer);
 // Retained renderer integrations use these paired references. Each retain must
 // have one release; the original owner still calls destroy after references end.

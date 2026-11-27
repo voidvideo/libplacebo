@@ -9,12 +9,11 @@ struct instance { pl_gpu gpu; pl_dispatch dispatch; struct blend_config config; 
 struct ticket { pl_tex output; };
 static void retain(void *p) {}
 static void release(void *p) {}
-static enum pl_mixer_status negotiate(void *p, pl_gpu gpu,
-    const struct pl_mixer_config *config, struct pl_mixer_requirements *out)
+static enum pl_mixer_status negotiate(void *p, pl_gpu gpu, struct pl_mixer_requirements *out)
 {
-    if (config->size != sizeof(struct blend_config) || !pl_vulkan_get(gpu))
+    if (!p || !pl_vulkan_get(gpu))
         return PL_MIXER_UNSUPPORTED;
-    const struct blend_config *c = config->data;
+    const struct blend_config *c = p;
     *out = (struct pl_mixer_requirements) {
         .backend = PL_MIXER_BACKEND_VULKAN, .domain = c->domain,
         .radius = 1, .max_frames = 2,
@@ -25,12 +24,12 @@ static enum pl_mixer_status negotiate(void *p, pl_gpu gpu,
     return out->format ? PL_MIXER_OK : PL_MIXER_UNSUPPORTED;
 }
 static enum pl_mixer_status create(void *p, pl_gpu gpu,
-    const struct pl_mixer_config *config, const struct pl_mixer_requirements *q, void **out)
+    const struct pl_mixer_requirements *q, void **out)
 {
     struct instance *i = calloc(1, sizeof(*i));
     if (!i) return PL_MIXER_FAILED;
     i->gpu = gpu;
-    memcpy(&i->config, config->data, sizeof(i->config));
+    memcpy(&i->config, p, sizeof(i->config));
     i->dispatch = pl_dispatch_create(gpu->log, gpu);
     i->config.stats->instances++;
     *out = i;
@@ -105,22 +104,19 @@ static void destroy(void *priv)
     pl_dispatch_destroy(&i->dispatch);
     free(i);
 }
+// The application supplies the configuration as the descriptor's priv.
 static const struct pl_mixer_descriptor desc = {
     .abi_version = PL_MIXER_ABI_VERSION, .struct_size = sizeof(desc),
-    .id = "test.vulkan-blend", .name = "Vulkan blend test",
+    .name = "Vulkan blend test",
     .retain = retain, .release = release, .negotiate = negotiate, .create = create,
     .submit = submit, .poll = poll, .release_job = cleanup, .destroy = destroy,
 };
-enum pl_mixer_status pl_mixer_module_entry(uint32_t api, uint32_t abi, struct pl_mixer_module *out);
 #ifdef _WIN32
 __declspec(dllexport)
 #else
 __attribute__((visibility("default")))
 #endif
-enum pl_mixer_status pl_mixer_module_entry(uint32_t api, uint32_t abi, struct pl_mixer_module *out)
+const struct pl_mixer_descriptor *test_blend_descriptor(void)
 {
-    if (api != PL_API_VER || abi != PL_MIXER_ABI_VERSION) return PL_MIXER_UNSUPPORTED;
-    if (!out || out->struct_size < sizeof(*out)) return PL_MIXER_INVALID;
-    out->num_mixers = 1; out->mixers = &desc;
-    return PL_MIXER_OK;
+    return &desc;
 }

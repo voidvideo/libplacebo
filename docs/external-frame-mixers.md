@@ -1,32 +1,26 @@
 # External frame mixer C interface
 
 The public contract in [frame_mixer.h](../src/include/libplacebo/frame_mixer.h)
-supplies registration, configuration negotiation, and retained asynchronous jobs.
+supplies instance creation, requirements negotiation, and retained asynchronous jobs.
 The adapter in [renderer.h](../src/include/libplacebo/renderer.h) connects those
 jobs to prepared source caches and the renderer's color-finishing stage.
-The application loads modules and supplies the queue-selected frame mix. Existing
+The application owns its implementations and supplies the queue-selected frame mix. Existing
 `pl_render_image_mix` calls continue to use their ordinary filter path.
 
-## Load and control an implementation
+## Create an implementation
 
-The application loads a library and resolves `PL_MIXER_MODULE_ENTRY`.
-The entry function receives `PL_API_VER`, `PL_MIXER_ABI_VERSION`, and a
-caller-sized `pl_mixer_module`. It returns descriptors for its implementations.
-The module must reject incompatible versions. The loader test builds and opens
-an actual separate shared library using this convention.
+The application owns implementation discovery, registration and settings.
+It passes one `pl_mixer_descriptor` to `pl_mixer_create(gpu, descriptor, &out)`:
+the ABI version, an optional diagnostic name, a `priv` pointer carrying the
+implementation's configuration, and C callbacks. No Void types cross the
+interface. Libplacebo does not load libraries or keep a registry.
 
-The application registers descriptors with `pl_mixer_register`. It can enumerate
-them with `pl_mixer_registry_count` and `pl_mixer_registry_get`. Each descriptor
-has an implementation ID, display name, optional JSON settings schema, and C
-callbacks. No Void types cross the interface. Libplacebo does not load libraries
-or introduce a second application plugin manager.
-
-`pl_mixer_create` passes the application's immutable configuration bytes and
-revision to negotiation, validates returned requirements, and creates an instance.
-Configuration updates create another instance. The application decides when that
-instance becomes active; this API does not substitute an earlier configuration
-when creation fails. Creation is synchronous and may compile pipelines or load
-models. Call it on the application's preparation worker.
+`pl_mixer_create` copies the descriptor, calls negotiation, validates the returned
+requirements, and creates an instance. The instance retains `priv` until it is
+destroyed. A configuration change creates another instance. The application
+decides when that instance becomes active; this API does not substitute an
+earlier configuration when creation fails. Creation is synchronous and may
+compile pipelines or load models. Call it on the application's preparation worker.
 
 The implementation chooses a Vulkan or CUDA backend, a completed or linear RGB
 contract, a texture format, a temporal radius, a maximum input capacity and a maximum number of outstanding jobs,
@@ -35,7 +29,7 @@ frames. Linear input requires a floating-point format. CUDA requires an admitted
 export handle; that check alone does not prove CUDA device or format compatibility.
 The implementation must check those additional requirements during creation.
 
-All API calls for a registry and its instances are caller-serialized. The API
+All API calls for an instance are caller-serialized. The API
 creates no worker threads and does not determine which application thread runs
 callbacks. The application must also honor libplacebo device/queue threading rules.
 
@@ -73,8 +67,8 @@ polling; consumer-side GPU dependency chaining is not implemented here.
 
 Destroying a pending job returns `BUSY` and preserves the job. After terminal
 completion, job destruction calls the implementation's ticket cleanup, then
-releases the resource owner. Instance destruction refuses live jobs and retained adapter owners; unregister
-refuses live instances; registry destruction refuses live registrations. There
+releases the resource owner. Instance destruction refuses live jobs and retained
+adapter owners, then releases the descriptor's `priv`. There
 is no implicit cancellation, wait, retry, or alternate mixer selection.
 
 ## Connect jobs to the prepared renderer
@@ -95,7 +89,7 @@ domain must match the implementation's negotiated requirements.
 5. After `OK`, call `pl_renderer_mixer_finish` on the renderer owner. It acquires
    the destination, runs the prepared output stage, and releases the request.
 6. Destroy the adapter after all requests and retained resource leases have ended.
-   Then destroy the mixer instance and unload its module through the core lifecycle.
+   Then destroy the mixer instance.
 
 Source timestamps and the requested timestamp are absolute seconds.
 `pl_frame_mix.timestamps` does not participate in this adapter. The application
@@ -162,14 +156,14 @@ are permitted; the interface does not require CPU readback.
 
 ## Verified scope and remaining integration
 
-`renderer_mixer` loads a separate Vulkan blend module and executes GPU shaders.
+`renderer_mixer` loads a separate Vulkan blend library and executes GPU shaders.
 It checks completed and linear RGB, nonlinear target LUT placement, source render
 reuse, allocation/content identities, pending output protection, explicit failure,
 configuration overlap, resize, and resource retirement. Twenty consecutive runs
 passed on an NVIDIA GeForce RTX 5070. This is a correctness fixture with small
 textures, not a 4K throughput or fullscreen playback benchmark.
 
-All 30 configured tests subsequently passed using Void's staged Vulkan loader
+All 30 configured tests passed on 2026-11-27 using Void's staged Vulkan loader
 and Khronos validation layer, both version 1.4.363, with validation enabled.
 The logs contained no validation errors or VUID messages. This includes the
 prepared-render numerical regression and external mixer fixture. The queue-plan

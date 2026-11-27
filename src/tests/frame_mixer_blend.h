@@ -16,3 +16,8 @@ struct blend_config {
     // Declared max_in_flight; zero declares 2.
     uint32_t max_in_flight;
 };
+// Exported by the fixture library; priv is NULL and must be set to a
+// struct blend_config that outlives the created instance.
+#define TEST_BLEND_DESCRIPTOR "test_blend_descriptor"
+typedef const struct pl_mixer_descriptor *(*test_blend_descriptor_fn)(void);
+const struct pl_mixer_descriptor *test_blend_descriptor(void);

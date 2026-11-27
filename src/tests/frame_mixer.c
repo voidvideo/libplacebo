@@ -14,8 +14,7 @@ static void retain(void *p) { ((struct state *) p)->modules++; }
 static void release(void *p) { ((struct state *) p)->modules--; }
 static void lease(void *p) { ((struct state *) p)->leases++; }
 static void unlease(void *p) { ((struct state *) p)->leases--; }
-static enum pl_mixer_status negotiate(void *p, pl_gpu gpu,
-    const struct pl_mixer_config *c, struct pl_mixer_requirements *r)
+static enum pl_mixer_status negotiate(void *p, pl_gpu gpu, struct pl_mixer_requirements *r)
 {
     *r = (struct pl_mixer_requirements) {
         .backend = PL_MIXER_BACKEND_VULKAN, .domain = PL_MIXER_COLOR_LINEAR,
@@ -30,7 +29,7 @@ static enum pl_mixer_status negotiate(void *p, pl_gpu gpu,
     return PL_MIXER_OK;
 }
 static enum pl_mixer_status create(void *p, pl_gpu gpu,
-    const struct pl_mixer_config *c, const struct pl_mixer_requirements *r, void **out)
+    const struct pl_mixer_requirements *r, void **out)
 {
     ((struct state *)p)->instances++; *out = p; return PL_MIXER_OK;
 }
@@ -55,31 +54,32 @@ int main(void)
     struct state state = {0};
     struct pl_mixer_descriptor d = {
         .abi_version = PL_MIXER_ABI_VERSION, .struct_size = sizeof(d),
-        .id = "test.external", .name = "Test", .priv = &state,
+        .name = "Test", .priv = &state,
         .retain = retain, .release = release, .negotiate = negotiate,
         .create = create, .destroy = destroy, .submit = submit,
         .poll = poll, .release_job = release_job,
     };
-    pl_mixer_registry r = pl_mixer_registry_create();
-    assert(r);
-    d.abi_version++;
-    assert(pl_mixer_register(r, &d) == PL_MIXER_UNSUPPORTED);
-    d.abi_version--;
-    assert(pl_mixer_register(r, &d) == PL_MIXER_OK);
-    assert(pl_mixer_register(r, &d) == PL_MIXER_INVALID);
-    assert(state.modules == 1 && pl_mixer_registry_count(r) == 1);
-    assert(pl_mixer_registry_get(r, 0)->create == create);
-    assert(!pl_mixer_registry_get(r, 1));
     const struct pl_gpu_t gpu = {.formats = formats, .num_formats = 1};
-    const struct pl_mixer_config config = {.revision = 1};
     pl_mixer m = NULL;
+    d.abi_version++;
+    assert(pl_mixer_create(&gpu, &d, &m) == PL_MIXER_UNSUPPORTED && !m);
+    d.abi_version--;
+    d.struct_size--;
+    assert(pl_mixer_create(&gpu, &d, &m) == PL_MIXER_UNSUPPORTED && !m);
+    d.struct_size++;
+    d.submit = NULL;
+    assert(pl_mixer_create(&gpu, &d, &m) == PL_MIXER_INVALID && !m);
+    d.submit = submit;
+    assert(pl_mixer_create(NULL, &d, &m) == PL_MIXER_INVALID && !m);
+    assert(pl_mixer_create(&gpu, NULL, &m) == PL_MIXER_INVALID && !m);
+    assert(!state.modules && !state.instances);
     state.cuda = true;
-    assert(pl_mixer_create(r, d.id, &gpu, &config, &m) == PL_MIXER_UNSUPPORTED);
-    assert(!m && !state.instances); // reject before creating a CUDA instance
+    assert(pl_mixer_create(&gpu, &d, &m) == PL_MIXER_UNSUPPORTED);
+    assert(!m && !state.instances && !state.modules); // reject before creating a CUDA instance
     state.cuda = false;
-    assert(pl_mixer_create(r, d.id, &gpu, &config, &m) == PL_MIXER_OK);
-    assert(pl_mixer_unregister(r, d.id) == PL_MIXER_BUSY);
-    assert(pl_mixer_registry_destroy(&r) == PL_MIXER_BUSY);
+    assert(pl_mixer_create(&gpu, &d, &m) == PL_MIXER_OK);
+    d.submit = NULL; // the instance owns its copy of the callback table
+    assert(state.modules == 1 && state.instances == 1);
     assert(pl_mixer_get_requirements(m)->max_in_flight == 1);
     struct pl_tex_t tex[3] = {0};
     for (int i = 0; i < 3; i++)
@@ -135,16 +135,18 @@ int main(void)
     assert(pl_mixer_submit(m, &job, &records[0], &j) == PL_MIXER_INVALID && !j && !state.leases);
     state.submitted = false;
     assert(pl_mixer_destroy(&m) == PL_MIXER_OK && !m);
+    assert(!state.modules && !state.instances);
+    d.submit = submit;
 
     // An unknown completion model is refused at creation.
     state.completion = (enum pl_mixer_completion) 7;
-    assert(pl_mixer_create(r, d.id, &gpu, &config, &m) == PL_MIXER_UNSUPPORTED && !m);
+    assert(pl_mixer_create(&gpu, &d, &m) == PL_MIXER_UNSUPPORTED && !m);
 
     // Ordered completion: SUBMITTED is admitted work that keeps its lease and
     // cannot be destroyed until poll reports completion, OK or FAILED. A
     // submitted job never returns to PENDING.
     state.completion = PL_MIXER_COMPLETION_ORDERED;
-    assert(pl_mixer_create(r, d.id, &gpu, &config, &m) == PL_MIXER_OK);
+    assert(pl_mixer_create(&gpu, &d, &m) == PL_MIXER_OK);
     state.ordered = state.submitted = true;
     for (int fail = 0; fail < 2; fail++) {
         state.fail = fail; state.polls = 0; state.after_submit = PL_MIXER_SUBMITTED;
@@ -168,9 +170,6 @@ int main(void)
     assert(pl_mixer_poll(j) == PL_MIXER_OK);
     assert(pl_mixer_job_destroy(&j) == PL_MIXER_OK && !state.leases);
     assert(pl_mixer_destroy(&m) == PL_MIXER_OK && !m);
-    assert(!state.instances);
-    assert(pl_mixer_unregister(r, d.id) == PL_MIXER_OK);
-    assert(!state.modules);
-    assert(pl_mixer_registry_destroy(&r) == PL_MIXER_OK && !r);
+    assert(!state.instances && !state.modules);
     return 0;
 }

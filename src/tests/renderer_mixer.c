@@ -116,7 +116,18 @@ static void pixels(pl_gpu gpu, pl_tex output, float a, float b, float t,
     }
     free(actual);
 }
-static void run(pl_gpu gpu, pl_mixer_registry registry, bool linear, bool lut)
+// The application owns implementation selection: it supplies one descriptor
+// whose priv carries the fixture configuration.
+static pl_mixer blend_mixer(pl_gpu gpu, const struct pl_mixer_descriptor *blend,
+                            struct blend_config *settings)
+{
+    struct pl_mixer_descriptor d = *blend;
+    d.priv = settings;
+    pl_mixer mixer = NULL;
+    REQUIRE(pl_mixer_create(gpu, &d, &mixer) == PL_MIXER_OK);
+    return mixer;
+}
+static void run(pl_gpu gpu, const struct pl_mixer_descriptor *blend, bool linear, bool lut)
 {
     struct source counters[3] = {0};
     pl_tex textures[3]; struct pl_frame sources[3];
@@ -157,9 +168,7 @@ static void run(pl_gpu gpu, pl_mixer_registry registry, bool linear, bool lut)
     struct blend_stats stats = {0};
     struct blend_config settings = {.domain = linear ? PL_MIXER_COLOR_LINEAR : PL_MIXER_COLOR_COMPLETED,
                                     .gain = 1, .stats = &stats};
-    struct pl_mixer_config config = {.revision = 1, .data = &settings, .size = sizeof(settings)};
-    pl_mixer mixer = NULL;
-    REQUIRE(pl_mixer_create(registry, "test.vulkan-blend", gpu, &config, &mixer) == PL_MIXER_OK);
+    pl_mixer mixer = blend_mixer(gpu, blend, &settings);
     pl_renderer rr = pl_renderer_create(gpu->log, gpu);
     const struct pl_frame *frames[2] = {&sources[0], &sources[1]};
     uint64_t signatures[2] = {10, 11};
@@ -234,9 +243,8 @@ static void run(pl_gpu gpu, pl_mixer_registry registry, bool linear, bool lut)
     struct blend_stats next_stats = {0};
     struct blend_config next_settings = settings;
     next_settings.stats = &next_stats; next_settings.gain = .5f;
-    struct pl_mixer_config next_config = {.revision = 2, .data = &next_settings, .size = sizeof(next_settings)};
-    pl_mixer next_mixer = NULL; pl_renderer_mixer next = NULL;
-    REQUIRE(pl_mixer_create(registry, "test.vulkan-blend", gpu, &next_config, &next_mixer) == PL_MIXER_OK);
+    pl_mixer next_mixer = blend_mixer(gpu, blend, &next_settings);
+    pl_renderer_mixer next = NULL;
     REQUIRE(pl_renderer_mixer_describe(rr, next_mixer, &mix, &target, &snapshot, &next) == PL_RENDERER_PREPARE_OK);
     prepare(next);
     REQUIRE(pl_renderer_mixer_begin(next, &mix, times, 1.5, 2, &target) == PL_MIXER_OK);
@@ -290,7 +298,7 @@ static void run(pl_gpu gpu, pl_mixer_registry registry, bool linear, bool lut)
 // or by the renderer mixer's job record pool when the implementation admits
 // more), retire releases finished work and counts failures after submission,
 // and destroy waits for retire.
-static void run_ordered(pl_gpu gpu, pl_mixer_registry registry, uint32_t max_in_flight)
+static void run_ordered(pl_gpu gpu, const struct pl_mixer_descriptor *blend, uint32_t max_in_flight)
 {
     struct source counters[2] = {0};
     pl_tex textures[2]; struct pl_frame sources[2];
@@ -323,9 +331,7 @@ static void run_ordered(pl_gpu gpu, pl_mixer_registry registry, uint32_t max_in_
                                     .ordered = true, .max_in_flight = max_in_flight};
     const int limit = !max_in_flight ? 2 : max_in_flight < PL_RENDERER_MIXER_MAX_IN_FLIGHT
                     ? (int) max_in_flight : PL_RENDERER_MIXER_MAX_IN_FLIGHT;
-    struct pl_mixer_config config = {.revision = 1, .data = &settings, .size = sizeof(settings)};
-    pl_mixer mixer = NULL;
-    REQUIRE(pl_mixer_create(registry, "test.vulkan-blend", gpu, &config, &mixer) == PL_MIXER_OK);
+    pl_mixer mixer = blend_mixer(gpu, blend, &settings);
     REQUIRE(pl_mixer_get_requirements(mixer)->completion == PL_MIXER_COMPLETION_ORDERED);
     pl_renderer rr = pl_renderer_create(gpu->log, gpu);
     const struct pl_frame *frames[2] = {&sources[0], &sources[1]};
@@ -396,26 +402,22 @@ int main(int argc, char **argv)
     REQUIRE(argc == 2);
 #ifdef _WIN32
     HMODULE library = LoadLibraryA(argv[1]); REQUIRE(library);
-    pl_mixer_module_entry_fn entry = (pl_mixer_module_entry_fn)GetProcAddress(library, PL_MIXER_MODULE_ENTRY);
+    test_blend_descriptor_fn get = (test_blend_descriptor_fn)GetProcAddress(library, TEST_BLEND_DESCRIPTOR);
 #else
     void *library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL); REQUIRE(library);
-    pl_mixer_module_entry_fn entry = (pl_mixer_module_entry_fn)dlsym(library, PL_MIXER_MODULE_ENTRY);
+    test_blend_descriptor_fn get = (test_blend_descriptor_fn)dlsym(library, TEST_BLEND_DESCRIPTOR);
 #endif
-    REQUIRE(entry);
-    struct pl_mixer_module module = {.struct_size = sizeof(module)};
-    REQUIRE(entry(PL_API_VER, PL_MIXER_ABI_VERSION, &module) == PL_MIXER_OK);
+    REQUIRE(get);
+    const struct pl_mixer_descriptor *blend = get();
+    REQUIRE(blend && blend->abi_version == PL_MIXER_ABI_VERSION && !blend->priv);
     pl_log log = pl_test_logger();
     pl_vulkan vk = pl_vulkan_create(log, pl_vulkan_params(.allow_software = true));
     if (!vk) return SKIP;
     if (!pl_pass_prepare_supported(vk->gpu)) return SKIP;
-    pl_mixer_registry registry = pl_mixer_registry_create();
-    REQUIRE(pl_mixer_register(registry, module.mixers) == PL_MIXER_OK);
     for (int linear = 0; linear < 2; linear++)
-        for (int lut = 0; lut < 2; lut++) run(vk->gpu, registry, linear, lut);
-    run_ordered(vk->gpu, registry, 0); // the implementation's max_in_flight (2)
-    run_ordered(vk->gpu, registry, 2 * PL_RENDERER_MIXER_MAX_IN_FLIGHT); // the job pool
-    REQUIRE(pl_mixer_unregister(registry, module.mixers->id) == PL_MIXER_OK);
-    REQUIRE(pl_mixer_registry_destroy(&registry) == PL_MIXER_OK);
+        for (int lut = 0; lut < 2; lut++) run(vk->gpu, blend, linear, lut);
+    run_ordered(vk->gpu, blend, 0); // the implementation's max_in_flight (2)
+    run_ordered(vk->gpu, blend, 2 * PL_RENDERER_MIXER_MAX_IN_FLIGHT); // the job pool
     pl_vulkan_destroy(&vk); pl_log_destroy(&log);
 #ifdef _WIN32
     REQUIRE(FreeLibrary(library));

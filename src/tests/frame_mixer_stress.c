@@ -32,7 +32,6 @@ struct instance {
     struct module *module;
     bool live;
     uint64_t revision;
-    int setting;
 };
 struct ticket {
     const struct pl_mixer_job_params *params;
@@ -45,6 +44,7 @@ struct owner { int refs, retains, releases, ticket_releases; };
 struct module {
     unsigned refs, creates, destroys, submits, cleanups;
     enum pl_mixer_status negotiation_result, creation_result, submission_result;
+    uint64_t next_revision; // configuration of the next created instance
     struct pl_mixer_requirements requirements;
     struct instance instances[SLOTS];
     struct ticket tickets[SLOTS];
@@ -79,23 +79,21 @@ static void release_owner(void *p)
     assert(o->refs > 0);
     o->refs--; o->releases++;
 }
-static enum pl_mixer_status negotiate(void *p, pl_gpu g,
-    const struct pl_mixer_config *c, struct pl_mixer_requirements *out)
+static enum pl_mixer_status negotiate(void *p, pl_gpu g, struct pl_mixer_requirements *out)
 {
     struct module *m = p;
     *out = m->requirements;
     return m->negotiation_result;
 }
 static enum pl_mixer_status create(void *p, pl_gpu g,
-    const struct pl_mixer_config *c, const struct pl_mixer_requirements *r, void **out)
+    const struct pl_mixer_requirements *r, void **out)
 {
     struct module *m = p;
     if (m->creation_result != PL_MIXER_OK) return m->creation_result;
     for (int i = 0; i < SLOTS; i++) {
         if (m->instances[i].live) continue;
         m->instances[i] = (struct instance) {
-            .module = m, .live = true, .revision = c->revision,
-            .setting = c->size ? *(const int *)c->data : 0,
+            .module = m, .live = true, .revision = m->next_revision,
         };
         m->creates++;
         *out = &m->instances[i];
@@ -153,11 +151,11 @@ static void cleanup(void *p, void *t)
     ticket->instance->module->cleanups++;
     *ticket = (struct ticket) {0};
 }
-static struct pl_mixer_descriptor descriptor(struct module *m, const char *id)
+static struct pl_mixer_descriptor descriptor(struct module *m)
 {
     return (struct pl_mixer_descriptor) {
         .abi_version = PL_MIXER_ABI_VERSION, .struct_size = sizeof(struct pl_mixer_descriptor),
-        .id = id, .name = id, .priv = m, .retain = retain, .release = release,
+        .name = "stress", .priv = m, .retain = retain, .release = release,
         .negotiate = negotiate, .create = create, .destroy = destroy,
         .submit = submit, .poll = poll, .release_job = cleanup,
     };
@@ -185,13 +183,11 @@ static void input_init(struct input *in, uint64_t epoch)
         .owner = &in->owner, .retain = retain_owner, .release = release_owner,
     };
 }
-static pl_mixer make_instance(pl_mixer_registry r, const char *id, uint64_t revision)
+static pl_mixer make_instance(const struct pl_mixer_descriptor *d, uint64_t revision)
 {
-    int setting = (int)revision;
-    struct pl_mixer_config c = {.revision = revision, .data = &setting, .size = sizeof(setting)};
+    ((struct module *) d->priv)->next_revision = revision;
     pl_mixer m = NULL;
-    assert(pl_mixer_create(r, id, &gpu, &c, &m) == PL_MIXER_OK);
-    setting = -1; // implementation must have copied borrowed settings
+    assert(pl_mixer_create(&gpu, d, &m) == PL_MIXER_OK);
     return m;
 }
 static void cycles(void)
@@ -200,11 +196,9 @@ static void cycles(void)
     static const int orders[6][3] = {{0,1,2}, {0,2,1}, {1,0,2}, {1,2,0}, {2,0,1}, {2,1,0}};
     for (unsigned cycle = 0; cycle < CYCLES; cycle++) {
         struct module module = {.requirements = requirements(), .submission_result = PL_MIXER_PENDING};
-        struct pl_mixer_descriptor d = descriptor(&module, "stress");
-        pl_mixer_registry r = pl_mixer_registry_create();
-        assert(pl_mixer_register(r, &d) == PL_MIXER_OK);
-        d.submit = NULL; // registration must own its table copy
-        pl_mixer old = make_instance(r, "stress", cycle * 2);
+        struct pl_mixer_descriptor d = descriptor(&module);
+        pl_mixer old = make_instance(&d, cycle * 2);
+        d.submit = NULL; // the instance must own its table copy
         struct input in[4]; pl_mixer_job jobs[4] = {0};
         struct pl_mixer_job_t records[4] = {0};
         for (int n = 0; n < 3; n++) {
@@ -217,13 +211,12 @@ static void cycles(void)
         assert(pl_mixer_submit(old, &in[3].job, &records[3], &jobs[3]) == PL_MIXER_BUSY);
         assert(!jobs[3] && !in[3].owner.retains);
         // New configuration can exist while an older generation still has work.
-        pl_mixer next = make_instance(r, "stress", cycle * 2 + 1);
+        d = descriptor(&module);
+        pl_mixer next = make_instance(&d, cycle * 2 + 1);
         assert(module.instances[0].revision == cycle * 2);
-        assert(module.instances[0].setting == (int)(cycle * 2));
-        assert(module.instances[1].setting == (int)(cycle * 2 + 1));
+        assert(module.instances[1].revision == cycle * 2 + 1);
+        assert(module.refs == 2); // one reference per live instance
         assert(pl_mixer_submit(next, &in[3].job, &records[3], &jobs[3]) == PL_MIXER_PENDING);
-        assert(pl_mixer_unregister(r, "stress") == PL_MIXER_BUSY);
-        assert(pl_mixer_registry_destroy(&r) == PL_MIXER_BUSY);
         for (int n = 0; n < 4; n++) {
             assert(pl_mixer_poll(jobs[n]) == PL_MIXER_PENDING);
             assert(pl_mixer_job_destroy(&jobs[n]) == PL_MIXER_BUSY);
@@ -256,8 +249,6 @@ static void cycles(void)
             assert(in[n].owner.refs == 0 && in[n].owner.ticket_releases == 1);
         }
         assert(pl_mixer_destroy(&old) == PL_MIXER_OK);
-        assert(pl_mixer_unregister(r, "stress") == PL_MIXER_OK);
-        assert(pl_mixer_registry_destroy(&r) == PL_MIXER_OK);
         assert(module.refs == 0 && module.creates == module.destroys && module.cleanups == 4);
         assert(allocations == 0);
     }
@@ -265,35 +256,29 @@ static void cycles(void)
 static void failures(void)
 {
     struct module module = {.requirements = requirements(), .submission_result = PL_MIXER_PENDING};
-    struct pl_mixer_descriptor d = descriptor(&module, "failures");
+    struct pl_mixer_descriptor d = descriptor(&module);
+    pl_mixer m = NULL;
     fail_next = 1;
-    assert(!pl_mixer_registry_create() && !allocations);
-    pl_mixer_registry r = pl_mixer_registry_create();
-    fail_next = 1;
-    assert(pl_mixer_register(r, &d) == PL_MIXER_FAILED && !module.refs);
-    assert(pl_mixer_register(r, &d) == PL_MIXER_OK);
-    struct pl_mixer_config config = {0}; pl_mixer m = NULL;
-    fail_next = 1;
-    assert(pl_mixer_create(r, d.id, &gpu, &config, &m) == PL_MIXER_FAILED);
-    assert(!m && !module.creates && allocations == 2);
+    assert(pl_mixer_create(&gpu, &d, &m) == PL_MIXER_FAILED);
+    assert(!m && !module.creates && !module.refs && allocations == 0);
     static const enum pl_mixer_status errors[] = {PL_MIXER_UNSUPPORTED, PL_MIXER_INVALID, PL_MIXER_FAILED};
     for (unsigned i = 0; i < sizeof(errors)/sizeof(errors[0]); i++) {
         module.negotiation_result = errors[i];
-        assert(pl_mixer_create(r, d.id, &gpu, &config, &m) == errors[i]);
-        assert(!m && allocations == 2 && !module.creates);
+        assert(pl_mixer_create(&gpu, &d, &m) == errors[i]);
+        assert(!m && allocations == 0 && !module.creates && !module.refs);
         module.negotiation_result = PL_MIXER_OK;
         module.creation_result = errors[i];
-        assert(pl_mixer_create(r, d.id, &gpu, &config, &m) == errors[i]);
-        assert(!m && allocations == 2 && !module.creates);
+        assert(pl_mixer_create(&gpu, &d, &m) == errors[i]);
+        assert(!m && allocations == 0 && !module.creates && !module.refs);
         module.creation_result = PL_MIXER_OK;
     }
-    m = make_instance(r, d.id, 1);
+    m = make_instance(&d, 1);
     struct input in; input_init(&in, 1); pl_mixer_job j = NULL;
     struct pl_mixer_job_t record = {0};
     for (unsigned i = 0; i < sizeof(errors)/sizeof(errors[0]); i++) {
         module.submission_result = errors[i];
         assert(pl_mixer_submit(m, &in.job, &record, &j) == errors[i]);
-        assert(!j && !in.owner.refs && !module.cleanups && allocations == 3);
+        assert(!j && !in.owner.refs && !module.cleanups && allocations == 1);
         assert(in.owner.retains == in.owner.releases && !record.mixer);
     }
     // Immediate completion is valid; poll must not invoke the plugin again.
@@ -301,7 +286,7 @@ static void failures(void)
     module.submission_result = PL_MIXER_OK;
     fail_next = 1;
     assert(pl_mixer_submit(m, &in.job, &record, &j) == PL_MIXER_OK && j == &record);
-    assert(fail_next == 1 && allocations == 3);
+    assert(fail_next == 1 && allocations == 1);
     fail_next = 0;
     // A record that holds a job is never reused.
     pl_mixer_job second = NULL;
@@ -313,16 +298,13 @@ static void failures(void)
     assert(pl_mixer_job_destroy(&j) == PL_MIXER_OK);
     assert(!in.owner.refs && in.owner.ticket_releases == 1);
     assert(pl_mixer_destroy(&m) == PL_MIXER_OK);
-    assert(pl_mixer_unregister(r, d.id) == PL_MIXER_OK);
-    assert(pl_mixer_registry_destroy(&r) == PL_MIXER_OK && !allocations);
+    assert(!allocations && !module.refs);
 }
 static void invalid_jobs(void)
 {
     struct module module = {.requirements = requirements(), .submission_result = PL_MIXER_PENDING};
-    struct pl_mixer_descriptor d = descriptor(&module, "validation");
-    pl_mixer_registry r = pl_mixer_registry_create();
-    assert(pl_mixer_register(r, &d) == PL_MIXER_OK);
-    pl_mixer m = make_instance(r, d.id, 1);
+    struct pl_mixer_descriptor d = descriptor(&module);
+    pl_mixer m = make_instance(&d, 1);
     for (unsigned n = 0; n < 16; n++) {
         struct input in; input_init(&in, 1);
         switch (n) {
@@ -346,52 +328,41 @@ static void invalid_jobs(void)
         pl_mixer_job j = NULL;
         struct pl_mixer_job_t record = {0};
         assert(pl_mixer_submit(m, &in.job, &record, &j) == PL_MIXER_INVALID);
-        assert(!j && !module.submits && !in.owner.retains && allocations == 3);
+        assert(!j && !module.submits && !in.owner.retains && allocations == 1);
     }
     assert(pl_mixer_destroy(&m) == PL_MIXER_OK);
-    assert(pl_mixer_unregister(r, d.id) == PL_MIXER_OK);
-    assert(pl_mixer_registry_destroy(&r) == PL_MIXER_OK && !allocations);
+    assert(!allocations && !module.refs);
 }
 
-static void negotiation_and_registry(void)
+static void negotiation(void)
 {
     struct module module = {.requirements = requirements()};
-    struct pl_mixer_descriptor d[3];
-    const char *ids[] = {"first", "middle", "last"};
-    pl_mixer_registry r = pl_mixer_registry_create();
-    for (unsigned n = 0; n < 13; n++) {
-        struct pl_mixer_descriptor bad = descriptor(&module, "bad");
+    for (unsigned n = 0; n < 11; n++) {
+        struct pl_mixer_descriptor bad = descriptor(&module);
         enum pl_mixer_status expected = PL_MIXER_INVALID;
         switch (n) {
-        case 0: bad.id = ""; break;
-        case 1: bad.name = NULL; break;
-        case 2: bad.retain = NULL; break;
-        case 3: bad.release = NULL; break;
-        case 4: bad.negotiate = NULL; break;
-        case 5: bad.create = NULL; break;
-        case 6: bad.submit = NULL; break;
-        case 7: bad.poll = NULL; break;
-        case 8: bad.release_job = NULL; break;
-        case 9: bad.destroy = NULL; break;
-        case 10: bad.struct_size = 0; expected = PL_MIXER_UNSUPPORTED; break;
-        case 11: bad.abi_version++; expected = PL_MIXER_UNSUPPORTED; break;
-        case 12: bad.id = NULL; break;
+        case 0: bad.retain = NULL; break;
+        case 1: bad.release = NULL; break;
+        case 2: bad.negotiate = NULL; break;
+        case 3: bad.create = NULL; break;
+        case 4: bad.submit = NULL; break;
+        case 5: bad.poll = NULL; break;
+        case 6: bad.release_job = NULL; break;
+        case 7: bad.destroy = NULL; break;
+        case 8: bad.struct_size = 0; expected = PL_MIXER_UNSUPPORTED; break;
+        case 9: bad.abi_version++; expected = PL_MIXER_UNSUPPORTED; break;
+        case 10: bad.name = NULL; expected = PL_MIXER_OK; break; // optional label
         }
-        assert(pl_mixer_register(r, &bad) == expected);
-        assert(!module.refs && pl_mixer_registry_count(r) == 0 && allocations == 1);
+        pl_mixer m = NULL;
+        assert(pl_mixer_create(&gpu, &bad, &m) == expected);
+        if (expected == PL_MIXER_OK) {
+            assert(m && module.refs == 1);
+            assert(pl_mixer_destroy(&m) == PL_MIXER_OK);
+        }
+        assert(!m && !module.refs && !allocations);
     }
-    for (unsigned i = 0; i < 3; i++) {
-        d[i] = descriptor(&module, ids[i]);
-        assert(pl_mixer_register(r, &d[i]) == PL_MIXER_OK);
-    }
-    assert(pl_mixer_registry_count(r) == 3 && module.refs == 3);
-    for (int i = 0; i < 3; i++)
-        assert(!strcmp(pl_mixer_registry_get(r, i)->id, ids[i]));
-    assert(!pl_mixer_registry_get(r, -1) && !pl_mixer_registry_get(r, 3));
-    assert(pl_mixer_unregister(r, "missing") == PL_MIXER_INVALID);
-    assert(pl_mixer_unregister(r, "middle") == PL_MIXER_OK);
-    assert(!strcmp(pl_mixer_registry_get(r, 1)->id, "last"));
-    struct pl_mixer_config config = {0};
+    struct pl_mixer_descriptor d = descriptor(&module);
+    const unsigned creates = module.creates;
     for (unsigned n = 0; n < 11; n++) {
         module.requirements = requirements();
         struct pl_mixer_requirements *q = &module.requirements;
@@ -409,27 +380,24 @@ static void negotiation_and_registry(void)
         case 10: q->backend = PL_MIXER_BACKEND_CUDA; break; // no export request
         }
         pl_mixer m = NULL;
-        assert(pl_mixer_create(r, "first", &gpu, &config, &m) == PL_MIXER_UNSUPPORTED);
-        assert(!m && !module.creates && allocations == 3);
+        assert(pl_mixer_create(&gpu, &d, &m) == PL_MIXER_UNSUPPORTED);
+        assert(!m && module.creates == creates && !module.refs && !allocations);
     }
     module.requirements = requirements();
     // Negotiation/create are synchronous. They must not publish pending instances.
     pl_mixer m = NULL;
     module.negotiation_result = PL_MIXER_PENDING;
-    assert(pl_mixer_create(r, "first", &gpu, &config, &m) == PL_MIXER_INVALID && !m);
+    assert(pl_mixer_create(&gpu, &d, &m) == PL_MIXER_INVALID && !m);
     module.negotiation_result = PL_MIXER_OK;
     module.creation_result = PL_MIXER_PENDING;
-    assert(pl_mixer_create(r, "first", &gpu, &config, &m) == PL_MIXER_INVALID && !m);
+    assert(pl_mixer_create(&gpu, &d, &m) == PL_MIXER_INVALID && !m);
     module.creation_result = PL_MIXER_OK;
-    m = make_instance(r, "last", 5);
-    // Removing another registration must not move or invalidate the live entry.
-    assert(pl_mixer_unregister(r, "first") == PL_MIXER_OK);
-    assert(pl_mixer_registry_count(r) == 1);
+    m = make_instance(&d, 5);
+    // Changing a later negotiation result does not mutate this instance's contract.
+    module.requirements.format = &unorm;
     assert(pl_mixer_get_requirements(m)->format == &fmt);
     assert(pl_mixer_destroy(&m) == PL_MIXER_OK);
-    assert(pl_mixer_unregister(r, "last") == PL_MIXER_OK);
-    assert(!module.refs && allocations == 1);
-    assert(pl_mixer_registry_destroy(&r) == PL_MIXER_OK && !allocations);
+    assert(!module.refs && !allocations);
 }
 
 
@@ -438,10 +406,8 @@ static void exact_sample_and_completed_color(void)
     struct module module = {.requirements = requirements(), .submission_result = PL_MIXER_OK};
     module.requirements.domain = PL_MIXER_COLOR_COMPLETED;
     module.requirements.format = &unorm;
-    struct pl_mixer_descriptor d = descriptor(&module, "completed");
-    pl_mixer_registry r = pl_mixer_registry_create();
-    assert(pl_mixer_register(r, &d) == PL_MIXER_OK);
-    pl_mixer m = make_instance(r, d.id, 1);
+    struct pl_mixer_descriptor d = descriptor(&module);
+    pl_mixer m = make_instance(&d, 1);
     // Changing a later negotiation result does not mutate this instance's contract.
     module.requirements = requirements();
     assert(pl_mixer_get_requirements(m)->domain == PL_MIXER_COLOR_COMPLETED);
@@ -462,18 +428,15 @@ static void exact_sample_and_completed_color(void)
     assert(in.owner.retains == 16 && in.owner.releases == 16 && !in.owner.refs);
     assert(module.cleanups == 16);
     assert(pl_mixer_destroy(&m) == PL_MIXER_OK);
-    assert(pl_mixer_unregister(r, d.id) == PL_MIXER_OK);
-    assert(pl_mixer_registry_destroy(&r) == PL_MIXER_OK && !allocations);
+    assert(!allocations && !module.refs);
 }
 
 
 static void shared_frame_lease(void)
 {
     struct module module = {.requirements = requirements(), .submission_result = PL_MIXER_PENDING};
-    struct pl_mixer_descriptor d = descriptor(&module, "shared");
-    pl_mixer_registry r = pl_mixer_registry_create();
-    assert(pl_mixer_register(r, &d) == PL_MIXER_OK);
-    pl_mixer m = make_instance(r, d.id, 1);
+    struct pl_mixer_descriptor d = descriptor(&module);
+    pl_mixer m = make_instance(&d, 1);
     struct input in[3]; pl_mixer_job jobs[3] = {0};
     struct pl_mixer_job_t records[3] = {0};
     for (unsigned n = 0; n < 3; n++) {
@@ -495,13 +458,12 @@ static void shared_frame_lease(void)
     }
     assert(in[0].owner.retains == 3 && in[0].owner.releases == 3);
     assert(pl_mixer_destroy(&m) == PL_MIXER_OK);
-    assert(pl_mixer_unregister(r, d.id) == PL_MIXER_OK);
-    assert(pl_mixer_registry_destroy(&r) == PL_MIXER_OK && !allocations);
+    assert(!allocations && !module.refs);
 }
 
 int main(void)
 {
-    failures(); invalid_jobs(); negotiation_and_registry(); exact_sample_and_completed_color(); shared_frame_lease(); cycles();
+    failures(); invalid_jobs(); negotiation(); exact_sample_and_completed_color(); shared_frame_lease(); cycles();
     printf("%d lifecycle cycles, %d admitted jobs, six completion orders; fault and validation cases passed\n",
            CYCLES, CYCLES * 4);
     return 0;
