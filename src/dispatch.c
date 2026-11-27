@@ -1587,9 +1587,13 @@ static int profile_collect(pl_dispatch dp, struct pass *pass,
     if (!pass->profile_clock)
         return -1;
 
+    // Check each result buffer without submitting the queued commands that
+    // may still use it; a busy buffer is collected on a later dispatch.
+    const struct pl_gpu_fns *impl = PL_PRIV(dp->gpu);
+    pl_assert(impl->buf_idle);
     int available = -1;
     for (int i = 0; i < PROFILE_RING; i++) {
-        if (pl_buf_poll(dp->gpu, pass->profile_buf[i], 0))
+        if (!impl->buf_idle(dp->gpu, pass->profile_buf[i]))
             continue;
         if (pass->profile_pending[i]) {
             uint32_t words[PROFILE_WORDS];
