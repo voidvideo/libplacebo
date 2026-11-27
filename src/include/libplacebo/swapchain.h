@@ -137,7 +137,8 @@ enum pl_swapchain_cancel_result {
 
 // End the current acquisition without presenting its contents. Call on the
 // acquiring thread, after all application access to the frame has ended, and
-// serialize with start/submit/cancel. May wait for GPU work to finish. Success
+// serialize with start/submit/cancel. Vulkan waits for the GPU work on the
+// acquired image to end (its release requires it), not for the whole GPU. Success
 // invalidates the borrowed frame and generates no presentation feedback.
 // A terminal failure also invalidates the frame. UNSUPPORTED leaves it intact.
 // Unlike submission, this operation never substitutes or displays any pixels.

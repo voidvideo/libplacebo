@@ -54,6 +54,10 @@ struct priv {
     VkSwapchainCreateInfoKHR protoInfo; // partially filled-in prototype
     struct vk_swapchain *current;
     PL_ARRAY(struct vk_swapchain*) retired;
+    // Timeline semaphore reused by every frame cancellation; each cancel
+    // signals the next value from its image's hold.
+    VkSemaphore cancel_sem;
+    uint64_t cancel_value;
 #ifdef PL_HAVE_WIN32
     HMONITOR exclusive_monitor;
     bool exclusive_managed;
@@ -715,6 +719,8 @@ static void vk_sw_destroy(pl_swapchain sw)
     release_exclusive(p);
     cleanup_retired_swapchains(sw, UINT64_MAX);
     swapchain_destroy(sw, &p->current, UINT64_MAX);
+    if (p->cancel_sem)
+        vk->DestroySemaphore(vk->dev, p->cancel_sem, PL_VK_ALLOC);
 
     vk_present_feedback_uninit(&p->feedback);
     pl_mutex_destroy(&p->lock);
@@ -1336,24 +1342,42 @@ static enum pl_swapchain_cancel_result vk_sw_cancel_frame(pl_swapchain sw)
 
     // The acquiring thread still owns p->lock. A dedicated semaphore avoids
     // signalling a presentation semaphore that no QueuePresent will consume.
+    // It is created by the first cancellation and reused by every later one.
     const uint32_t idx = p->current->last_imgidx;
-    VkSemaphore done = VK_NULL_HANDLE;
-    const VkSemaphoreCreateInfo seminfo = {
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-    };
-    bool ok = vk->CreateSemaphore(vk->dev, &seminfo, PL_VK_ALLOC, &done) == VK_SUCCESS;
+    bool ok = true;
+    if (!p->cancel_sem) {
+        const VkSemaphoreTypeCreateInfo typeinfo = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+        };
+        const VkSemaphoreCreateInfo seminfo = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            .pNext = &typeinfo,
+        };
+        ok = vk->CreateSemaphore(vk->dev, &seminfo, PL_VK_ALLOC, &p->cancel_sem) == VK_SUCCESS;
+        if (!ok)
+            p->cancel_sem = VK_NULL_HANDLE;
+    }
     if (ok) {
+        const pl_vulkan_sem hold = { p->cancel_sem, ++p->cancel_value };
         ok = pl_vulkan_hold_ex(sw->gpu, pl_vulkan_hold_params(
             .tex = p->current->images.elem[idx],
             .layout = VK_IMAGE_LAYOUT_GENERAL,
             .qf = VK_QUEUE_FAMILY_IGNORED,
-            .semaphore = {done},
+            .semaphore = hold,
         ));
         // The hold consumes the acquisition semaphore even if the application
-        // did not render. Native release requires all image use to have ended.
-        pl_gpu_finish(sw->gpu);
+        // did not render. Native release requires all use of this image to
+        // have ended: wait for its hold's signal only, never the whole GPU.
+        if (ok) {
+            ok = vk->WaitSemaphores(vk->dev, &(VkSemaphoreWaitInfo) {
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                .semaphoreCount = 1,
+                .pSemaphores = &hold.sem,
+                .pValues = &hold.value,
+            }, UINT64_MAX) == VK_SUCCESS;
+        }
         ok = ok && !vk->failed;
-        vk->DestroySemaphore(vk->dev, done, PL_VK_ALLOC);
     }
     if (ok) {
         const VkReleaseSwapchainImagesInfoKHR release = {
