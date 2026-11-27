@@ -701,6 +701,10 @@ static struct vk_pool *find_pool(struct vk_malloc *ma,
         .params = fixed,
         .index = ma->pools.num,
     };
+    // A pool can allocate new slabs after the original allocation and its
+    // caller's module are gone. Do not retain the caller's borrowed label.
+    pool->params.debug_tag = fixed.debug_tag
+        ? pl_strdup0(pool, pl_str0(fixed.debug_tag)) : NULL;
 
     PL_ARRAY_APPEND(ma, ma->pools, pool);
     return pool;
