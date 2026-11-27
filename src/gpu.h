@@ -215,5 +215,28 @@ void pl_pass_prepare_uninit(pl_gpu gpu);
 bool pl_pass_params_valid(pl_gpu gpu, const struct pl_pass_params *params);
 enum pl_prepared_pass_run_result pl_pass_run_checked(
     pl_gpu gpu, const struct pl_pass_run_params *params, bool prepared);
+
+// Drawable buffers kept by a pass for `pl_pass_run_vbo_checked`. A buffer is
+// reused only once `pl_buf_poll(gpu, buf, 0)` reports it idle; otherwise a new
+// one is allocated. The size matches the per-pass descriptor set count of the
+// Vulkan backend (`pl_pass_vk.dss`), which bounds how many runs of a pass can
+// be in flight. Runs beyond that use a buffer destroyed after the run.
+#define PL_VBO_RING_SIZE 16
+struct pl_vbo_ring {
+    pl_buf bufs[PL_VBO_RING_SIZE];
+    int num;  // number of valid entries in `bufs`
+    int next; // first entry to poll on the next run
+};
+
+struct pl_pass_vbo_rings {
+    struct pl_vbo_ring vert;
+    struct pl_vbo_ring index;
+};
+
+// Destroys all buffers owned by `rings`.
+void pl_pass_vbo_rings_uninit(pl_gpu gpu, struct pl_pass_vbo_rings *rings);
+
+// `rings` may be NULL, in which case every buffer is destroyed after the run.
 enum pl_prepared_pass_run_result pl_pass_run_vbo_checked(
-    pl_gpu gpu, const struct pl_pass_run_params *params, bool prepared);
+    pl_gpu gpu, const struct pl_pass_run_params *params, bool prepared,
+    struct pl_pass_vbo_rings *rings);

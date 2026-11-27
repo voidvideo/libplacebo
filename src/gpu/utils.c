@@ -1167,25 +1167,93 @@ error:
 
 void pl_pass_run_vbo(pl_gpu gpu, const struct pl_pass_run_params *params)
 {
-    (void) pl_pass_run_vbo_checked(gpu, params, false);
+    (void) pl_pass_run_vbo_checked(gpu, params, false, NULL);
+}
+
+void pl_pass_vbo_rings_uninit(pl_gpu gpu, struct pl_pass_vbo_rings *rings)
+{
+    struct pl_vbo_ring *all[] = { &rings->vert, &rings->index };
+    for (int r = 0; r < PL_ARRAY_SIZE(all); r++) {
+        for (int i = 0; i < all[r]->num; i++)
+            pl_buf_destroy(gpu, &all[r]->bufs[i]);
+        all[r]->num = all[r]->next = 0;
+    }
+}
+
+static pl_buf vbo_create(pl_gpu gpu, size_t size, const void *data)
+{
+    return pl_buf_create(gpu, pl_buf_params(
+        .size = size,
+        .initial_data = data,
+        .host_writable = true, // for re-use via `pl_buf_write`
+        .drawable = true,
+    ));
+}
+
+// Returns a drawable buffer containing `size` bytes of `data`. Never waits:
+// busy buffers are skipped and a new buffer is allocated instead. Sets
+// `*transient` if the caller must destroy the returned buffer after the run.
+static pl_buf vbo_ring_get(pl_gpu gpu, struct pl_vbo_ring *ring, size_t size,
+                           const void *data, bool *transient)
+{
+    *transient = false;
+    const int num = ring ? ring->num : 0;
+    for (int n = 0; n < num; n++) {
+        const int i = (ring->next + n) % num;
+        pl_buf buf = ring->bufs[i];
+        if (pl_buf_poll(gpu, buf, 0))
+            continue; // still in use
+
+        if (buf->params.size >= size) {
+            ring->next = (i + 1) % num;
+            pl_buf_write(gpu, buf, 0, data, size);
+            return buf;
+        }
+
+        // Idle but too small, replace it
+        pl_buf_destroy(gpu, &ring->bufs[i]);
+        ring->bufs[i] = vbo_create(gpu, size, data);
+        if (!ring->bufs[i]) {
+            memmove(&ring->bufs[i], &ring->bufs[i + 1],
+                    (ring->num - i - 1) * sizeof(ring->bufs[0]));
+            ring->num--;
+            ring->next = ring->num ? i % ring->num : 0;
+            return NULL;
+        }
+
+        ring->next = (i + 1) % num;
+        return ring->bufs[i];
+    }
+
+    pl_buf buf = vbo_create(gpu, size, data);
+    if (!buf)
+        return NULL;
+
+    if (ring && ring->num < PL_ARRAY_SIZE(ring->bufs)) {
+        ring->bufs[ring->num++] = buf;
+    } else {
+        *transient = true;
+    }
+
+    return buf;
 }
 
 enum pl_prepared_pass_run_result pl_pass_run_vbo_checked(
-    pl_gpu gpu, const struct pl_pass_run_params *params, bool prepared)
+    pl_gpu gpu, const struct pl_pass_run_params *params, bool prepared,
+    struct pl_pass_vbo_rings *rings)
 {
     if (!params->vertex_data && !params->index_data)
         return pl_pass_run_checked(gpu, params, prepared);
 
     struct pl_pass_run_params newparams = *params;
     pl_buf vert = NULL, index = NULL;
+    bool vert_transient = false, index_transient = false;
     enum pl_prepared_pass_run_result result = PL_PREPARED_PASS_RUN_FAILED;
 
     if (params->vertex_data) {
-        vert = pl_buf_create(gpu, pl_buf_params(
-            .size = pl_vertex_buf_size(params),
-            .initial_data = params->vertex_data,
-            .drawable = true,
-        ));
+        vert = vbo_ring_get(gpu, rings ? &rings->vert : NULL,
+                            pl_vertex_buf_size(params), params->vertex_data,
+                            &vert_transient);
 
         if (!vert) {
             PL_ERR(gpu, "Failed allocating vertex buffer!");
@@ -1197,11 +1265,9 @@ enum pl_prepared_pass_run_result pl_pass_run_vbo_checked(
     }
 
     if (params->index_data) {
-        index = pl_buf_create(gpu, pl_buf_params(
-            .size = pl_index_buf_size(params),
-            .initial_data = params->index_data,
-            .drawable = true,
-        ));
+        index = vbo_ring_get(gpu, rings ? &rings->index : NULL,
+                             pl_index_buf_size(params), params->index_data,
+                             &index_transient);
 
         if (!index) {
             PL_ERR(gpu, "Failed allocating index buffer!");
@@ -1214,8 +1280,10 @@ enum pl_prepared_pass_run_result pl_pass_run_vbo_checked(
 
     result = pl_pass_run_checked(gpu, &newparams, prepared);
 done:
-    pl_buf_destroy(gpu, &vert);
-    pl_buf_destroy(gpu, &index);
+    if (vert_transient)
+        pl_buf_destroy(gpu, &vert);
+    if (index_transient)
+        pl_buf_destroy(gpu, &index);
     return result;
 }
 

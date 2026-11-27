@@ -48,7 +48,12 @@ struct pl_pass_vk {
     VkDescriptorBufferInfo *dsbinfo;
     VkSpecializationInfo specInfo;
     size_t spec_size;
+
+    // Vertex/index buffers for runs with host vertex/index data
+    struct pl_pass_vbo_rings vbo;
 };
+
+pl_static_assert(PL_VBO_RING_SIZE == PL_ARRAY_SIZE(((struct pl_pass_vk *) 0)->dss));
 
 int vk_desc_namespace(pl_gpu gpu, enum pl_desc_type type)
 {
@@ -70,6 +75,7 @@ static void pass_destroy_cb(pl_gpu gpu, pl_pass pass)
     vk->DestroyDescriptorSetLayout(vk->dev, pass_vk->dsLayout, PL_VK_ALLOC);
     vk->DestroyShaderModule(vk->dev, pass_vk->vert, PL_VK_ALLOC);
     vk->DestroyShaderModule(vk->dev, pass_vk->shader, PL_VK_ALLOC);
+    pl_pass_vbo_rings_uninit(gpu, &pass_vk->vbo);
 
     pl_free((void *) pass);
 }
@@ -839,7 +845,8 @@ static bool pass_run(pl_gpu gpu, const struct pl_pass_run_params *params,
     struct pl_pass_vk *pass_vk = PL_PRIV(pass);
 
     if (params->vertex_data || params->index_data)
-        return pl_pass_run_vbo_checked(gpu, params, prepared) == PL_PREPARED_PASS_RUN_OK;
+        return pl_pass_run_vbo_checked(gpu, params, prepared, &pass_vk->vbo) ==
+               PL_PREPARED_PASS_RUN_OK;
 
     // Check if we need to re-specialize this pipeline
     if (!prepared && need_respec(pass, params)) {
