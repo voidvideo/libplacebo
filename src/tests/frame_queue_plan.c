@@ -183,6 +183,37 @@ static void interlaced(void)
     pl_queue_plan_destroy(&plan);
     pl_queue_destroy(&queue);
 }
+// Peeking maps an entry in place: it neither advances nor culls the queue,
+// maps each entry once, and invalidates outstanding plans.
+static void peek_mapped(void)
+{
+    const struct pl_gpu_t gpu = {0};
+    pl_queue queue = pl_queue_create(&gpu);
+    struct sample samples[2] = {0};
+    push(queue, &samples[0], 2.0, .04, PL_FIELD_NONE);
+    push(queue, &samples[1], 2.04, .04, PL_FIELD_NONE);
+    struct pl_queue_params settings = {0};
+    struct pl_queue_plan_cadence cadence = {.source_duration = .04, .output_duration = .04};
+    pl_queue_plan plan = NULL;
+    assert(pl_queue_plan_prepare(queue, &settings, &cadence, &plan) == PL_QUEUE_PLAN_PREPARED);
+    struct pl_frame frame = {0};
+    assert(pl_queue_peek_mapped(queue, 1, &frame));
+    assert(frame.user_data == &samples[1] && samples[1].mapped == 1);
+    assert(samples[0].mapped == 0 && pl_queue_num_frames(queue) == 2);
+    assert(pl_queue_plan_set_target(plan, 2.0) == PL_QUEUE_PLAN_STALE);
+    pl_queue_plan_destroy(&plan);
+    frame = (struct pl_frame) {0};
+    assert(pl_queue_peek_mapped(queue, 1, &frame));
+    assert(frame.user_data == &samples[1] && samples[1].mapped == 1);
+    assert(!pl_queue_peek_mapped(queue, 2, &frame));
+    assert(!pl_queue_peek_mapped(queue, -1, &frame));
+    samples[0].fail = true;
+    assert(!pl_queue_peek_mapped(queue, 0, &frame));
+    assert(samples[0].mapped == 1 && pl_queue_num_frames(queue) == 2);
+    assert(!samples[0].unmapped && !samples[1].unmapped && !samples[1].discarded);
+    pl_queue_destroy(&queue);
+    assert(samples[1].unmapped == 1);
+}
 static void invalidation_and_failure(void)
 {
     const struct pl_gpu_t gpu = {0};
@@ -475,6 +506,7 @@ int main(void)
     interlaced();
     interlaced_temporal_and_bootstrap();
     invalidation_and_failure();
+    peek_mapped();
     threshold_and_abandon();
     return 0;
 }

@@ -445,6 +445,129 @@ static void vulkan_profile_submission_tests(pl_vulkan vk)
     pl_tex_destroy(gpu, &target);
 }
 
+#define TRACE_EVENTS 256
+struct command_trace_log {
+    int num;
+    struct pl_vulkan_command_trace events[TRACE_EVENTS];
+};
+
+static void record_command(void *priv, const struct pl_vulkan_command_trace *event)
+{
+    struct command_trace_log *log = priv;
+    REQUIRE(log->num < TRACE_EVENTS);
+    log->events[log->num] = *event;
+    log->events[log->num].waits = log->events[log->num].signals = NULL;
+    log->num++;
+}
+
+// Every traced submission reports its queue lock, submission and completion in
+// that order, under one unique id. Disabling the trace stops all events.
+static void vulkan_command_trace_tests(pl_vulkan vk)
+{
+    pl_gpu gpu = vk->gpu;
+    pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+        .w = 8, .h = 8, .format = pl_find_named_fmt(gpu, "rgba8"), .blit_dst = true,
+    ));
+    REQUIRE(tex);
+    pl_gpu_finish(gpu); // no untraced command is still pending
+    static struct command_trace_log log;
+    log.num = 0;
+    pl_vulkan_set_command_trace(vk, record_command, &log);
+    for (int i = 0; i < 3; i++) {
+        pl_tex_clear(gpu, tex, (float[4]) {0});
+        pl_gpu_finish(gpu);
+    }
+    pl_vulkan_set_command_trace(vk, NULL, NULL);
+    const int traced = log.num;
+    pl_tex_clear(gpu, tex, (float[4]) {0});
+    pl_gpu_finish(gpu);
+    REQUIRE_CMP(log.num, ==, traced, "d");
+
+    static const enum pl_vulkan_command_trace_phase order[] = {
+        PL_VULKAN_COMMAND_QUEUE_LOCK_BEGIN, PL_VULKAN_COMMAND_QUEUE_LOCK_END,
+        PL_VULKAN_COMMAND_SUBMIT_BEGIN, PL_VULKAN_COMMAND_SUBMIT_END,
+        PL_VULKAN_COMMAND_COMPLETE,
+    };
+    int traced_submissions = 0;
+    uint64_t last_id = 0;
+    for (int i = 0; i < log.num; i++) {
+        const struct pl_vulkan_command_trace *e = &log.events[i];
+        REQUIRE(e->device == vk->device && e->queue && e->command_buffer);
+        if (e->phase != PL_VULKAN_COMMAND_QUEUE_LOCK_BEGIN)
+            continue;
+        // Each submission's events follow in order; nothing else interleaves
+        // on this single-threaded caller.
+        REQUIRE(e->submission_id > last_id);
+        last_id = e->submission_id;
+        REQUIRE(i + (int) PL_ARRAY_SIZE(order) <= log.num);
+        for (int k = 0; k < PL_ARRAY_SIZE(order); k++) {
+            const struct pl_vulkan_command_trace *f = &log.events[i + k];
+            REQUIRE_CMP(f->phase, ==, order[k], "d");
+            REQUIRE(f->submission_id == e->submission_id);
+            REQUIRE(f->command_buffer == e->command_buffer);
+            if (order[k] == PL_VULKAN_COMMAND_SUBMIT_BEGIN)
+                REQUIRE(f->num_signals >= 1); // the command's own timeline
+            if (order[k] == PL_VULKAN_COMMAND_SUBMIT_END ||
+                order[k] == PL_VULKAN_COMMAND_COMPLETE)
+                REQUIRE(f->result == VK_SUCCESS);
+        }
+        traced_submissions++;
+        i += PL_ARRAY_SIZE(order) - 1;
+    }
+    REQUIRE_CMP(traced_submissions, >=, 3, "d");
+    REQUIRE_CMP(traced_submissions * (int) PL_ARRAY_SIZE(order), ==, log.num, "d");
+    pl_tex_destroy(gpu, &tex);
+}
+
+static bool has_extension(pl_vulkan vk, const char *name)
+{
+    for (int i = 0; i < vk->num_extensions; i++) {
+        if (!strcmp(vk->extensions[i], name))
+            return true;
+    }
+    return false;
+}
+
+// Swapchain maintenance follows the enabled instance extensions the caller
+// declares: optional maintenance is skipped without its instance dependencies,
+// and required maintenance without them fails creation.
+static void vulkan_instance_extension_tests(pl_log log, pl_vk_inst inst, VkPhysicalDevice dev)
+{
+    const struct pl_vulkan_params base = *pl_vulkan_params(
+        .instance = inst->instance, .get_proc_addr = inst->get_proc_addr,
+        .device = dev,
+    );
+    // Only VK_KHR_surface: no surface maintenance or surface capabilities 2.
+    const char *surface_only[] = { VK_KHR_SURFACE_EXTENSION_NAME };
+    pl_vulkan vk = pl_vulkan_create_with_instance_extensions(log, &base, surface_only, 1);
+    REQUIRE(vk);
+    REQUIRE(!has_extension(vk, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME));
+    REQUIRE(!has_extension(vk, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME));
+    pl_vulkan_destroy(&vk);
+    vk = pl_vulkan_create_with_instance_extensions(log, &base, NULL, 0);
+    REQUIRE(vk);
+    REQUIRE(!has_extension(vk, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME));
+    REQUIRE(!has_extension(vk, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME));
+    pl_vulkan_destroy(&vk);
+
+    const char *const required[] = {
+        VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
+        VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
+    };
+    for (int i = 0; i < PL_ARRAY_SIZE(required); i++) {
+        struct pl_vulkan_params params = base;
+        params.extensions = &required[i];
+        params.num_extensions = 1;
+        REQUIRE(!pl_vulkan_create_with_instance_extensions(log, &params, surface_only, 1));
+    }
+
+    // The instance's actual list is accepted as given.
+    vk = pl_vulkan_create_with_instance_extensions(log, &base,
+        inst->extensions, inst->num_extensions);
+    REQUIRE(vk);
+    pl_vulkan_destroy(&vk);
+}
+
 int main(int argc, char **argv)
 {
     const bool buffer_only = argc == 2 && !strcmp(argv[1], "--buffer-interop");
@@ -542,6 +665,7 @@ int main(int argc, char **argv)
 #endif
         vulkan_buffer_import_rejections(vk);
         if (!buffer_only) {
+            vulkan_command_trace_tests(vk);
             vulkan_profile_submission_tests(vk);
             gpu_shader_tests(vk->gpu);
             if (surf)
@@ -606,6 +730,9 @@ int main(int argc, char **argv)
         if (!buffer_only)
             gpu_interop_tests(vk->gpu);
         pl_vulkan_destroy(&vk);
+
+        if (!buffer_only)
+            vulkan_instance_extension_tests(log, inst, devices[i]);
 
         // Reduce log spam after first tested device
         pl_log_level_update(log, PL_LOG_INFO);

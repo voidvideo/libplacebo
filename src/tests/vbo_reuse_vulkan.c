@@ -1,4 +1,5 @@
 #include "gpu.h"
+#include "vulkan/gpu.h"
 #include <libplacebo/vulkan.h>
 #include "utils.h"
 
@@ -284,6 +285,93 @@ static void test_indexed(pl_gpu gpu, pl_tex target, pl_fmt format)
     counting = false;
 }
 
+// Queue submissions made through the context.
+static PFN_vkQueueSubmit counted_submit;
+static PFN_vkQueueSubmit2KHR counted_submit2;
+static int submissions;
+
+static VKAPI_ATTR VkResult VKAPI_CALL count_submit(VkQueue queue, uint32_t count,
+    const VkSubmitInfo *info, VkFence fence)
+{
+    submissions++;
+    return counted_submit(queue, count, info, fence);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL count_submit2(VkQueue queue, uint32_t count,
+    const VkSubmitInfo2 *info, VkFence fence)
+{
+    submissions++;
+    return counted_submit2(queue, count, info, fence);
+}
+
+// A busy ring buffer is skipped without submitting queued commands: a held
+// semaphore keeps the first run's buffer busy, and a recorded clear stays
+// queued. The second run allocates a new buffer and submits once, for itself.
+static void test_busy_no_submit(pl_vulkan vk, pl_tex target, pl_fmt format)
+{
+    pl_gpu gpu = vk->gpu;
+    struct vk_ctx *ctx = ((struct pl_vk *) PL_PRIV(gpu))->vk;
+    PFN_vkSignalSemaphore SignalSemaphore = (PFN_vkSignalSemaphore)
+        vk->get_proc_addr(vk->instance, "vkSignalSemaphore");
+    REQUIRE(SignalSemaphore);
+    pl_tex queued = pl_tex_create(gpu, pl_tex_params(
+        .w = W, .h = H, .format = format, .blit_dst = true,
+    ));
+    VkSemaphore sem = pl_vulkan_sem_create(gpu, pl_vulkan_sem_params(
+        .type = VK_SEMAPHORE_TYPE_TIMELINE,
+    ));
+    REQUIRE(queued && sem);
+    pl_pass pass = create_pass(gpu, format);
+    struct vertex v[3];
+    created = destroyed = 0;
+    counting = true;
+
+    // The first run's next use of `target` waits for value 2 from the host.
+    REQUIRE(pl_vulkan_hold_ex(gpu, pl_vulkan_hold_params(
+        .tex = target, .layout = VK_IMAGE_LAYOUT_GENERAL,
+        .qf = VK_QUEUE_FAMILY_IGNORED, .semaphore = { sem, 1 },
+    )));
+    pl_vulkan_release_ex(gpu, pl_vulkan_release_params(
+        .tex = target, .layout = VK_IMAGE_LAYOUT_GENERAL,
+        .qf = VK_QUEUE_FAMILY_IGNORED, .semaphore = { sem, 2 },
+    ));
+    fullscreen(v, U8(64));
+    pl_pass_run(gpu, &(struct pl_pass_run_params) {
+        .pass = pass, .target = target, .vertex_count = 3, .vertex_data = v,
+    });
+    REQUIRE_CMP(created, ==, 1, "d");
+
+    pl_tex_clear(gpu, queued, (float[4]) {0}); // recorded, not submitted
+    counted_submit = ctx->QueueSubmit;
+    counted_submit2 = ctx->QueueSubmit2KHR;
+    ctx->QueueSubmit = counted_submit ? count_submit : NULL;
+    ctx->QueueSubmit2KHR = counted_submit2 ? count_submit2 : NULL;
+    submissions = 0;
+    fullscreen(v, U8(128));
+    pl_pass_run(gpu, &(struct pl_pass_run_params) {
+        .pass = pass, .target = target, .vertex_count = 3, .vertex_data = v,
+    });
+    ctx->QueueSubmit = counted_submit;
+    ctx->QueueSubmit2KHR = counted_submit2;
+    REQUIRE_CMP(created, ==, 2, "d"); // the first buffer was busy
+    REQUIRE_CMP(submissions, ==, 1, "d");
+
+    REQUIRE(SignalSemaphore(vk->device, &(VkSemaphoreSignalInfo) {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+        .semaphore = sem, .value = 2,
+    }) == VK_SUCCESS);
+    pl_gpu_finish(gpu);
+    uint8_t px[W * H * 4];
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = target, .ptr = px)));
+    require_fill(px, U8(128), U8(128));
+    pl_pass_destroy(gpu, &pass);
+    pl_gpu_finish(gpu);
+    REQUIRE_CMP(destroyed, ==, created, "d");
+    counting = false;
+    pl_vulkan_sem_destroy(gpu, &sem);
+    pl_tex_destroy(gpu, &queued);
+}
+
 int main(void)
 {
     pl_log log = pl_test_logger();
@@ -311,6 +399,7 @@ int main(void)
     test_reuse(gpu, target, format);
     test_growth(gpu, target, format);
     test_indexed(gpu, target, format);
+    test_busy_no_submit(vk, target, format);
 
     pl_tex_destroy(gpu, &target);
     impl->buf_create = original_create;

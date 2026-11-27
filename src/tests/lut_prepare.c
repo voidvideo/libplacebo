@@ -252,8 +252,14 @@ static void test_defaults(pl_gpu gpu, bool ewa)
     REQUIRE(c.count == 1);
     REQUIRE(creates == before_create && uploads == before_upload);
     compare(real, desc);
-    REQUIRE(sh_lut_stage(c.lut[0]));
+    // The public entry stages only a candidate-owned LUT, and only once.
+    REQUIRE(!pl_shader_lut_stage(NULL));
+    REQUIRE(!pl_shader_lut_stage(active));
+    REQUIRE(creates == before_create && uploads == before_upload);
+    REQUIRE(pl_shader_lut_stage(c.lut[0]));
     const int staged_create = creates, staged_upload = uploads;
+    REQUIRE(pl_shader_lut_stage(c.lut[0]));
+    REQUIRE(creates == staged_create && uploads == staged_upload);
     pl_shader execute = shader(gpu, false, NULL);
     emit_default(execute, src, &candidate, ewa);
     compare(real, execute);
