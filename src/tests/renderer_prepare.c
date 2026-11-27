@@ -7,6 +7,7 @@
 #include "pl_thread.h"
 #include "mpv_shader_fixtures.h"
 #include "pass_prepare_helpers.h"
+#include "dispatch.h"
 
 static _Thread_local bool describing, forbid_compile;
 static struct pl_gpu_fns original;
@@ -467,8 +468,12 @@ static void test_renderer_sampler_capture(pl_gpu gpu, struct pl_frame image, int
         fprintf(stderr, "renderer prepare: %s\n", pl_renderer_prepare_error(preparation));
     REQUIRE(state == PL_PASS_PREPARE_READY);
     describing = true;
+    // Unchanged frames are accepted from pass signatures: steady-state
+    // preflight and execution never rebuild shader text.
+    uint64_t text_builds = pl_dispatch_text_builds();
     for (int i = 0; i < 64; i++)
         REQUIRE(pl_renderer_preflight_image(preparation, &image, &target) == PL_RENDERER_PREPARE_OK);
+    REQUIRE(pl_dispatch_text_builds() == text_builds);
     if (image.num_planes > 1) {
         struct pl_frame changed_plane = image;
         changed_plane.planes[image.num_planes - 1].shift_x += 0.25;
@@ -476,10 +481,13 @@ static void test_renderer_sampler_capture(pl_gpu gpu, struct pl_frame image, int
         REQUIRE(pl_renderer_preflight_image(preparation, &changed_plane, &target) ==
                 PL_RENDERER_PREPARE_NOT_READY);
         REQUIRE(owner->descriptions == descriptions);
+        // A rejected pass may rebuild its text to report the difference.
+        text_builds = pl_dispatch_text_builds();
     }
     describing = false;
     REQUIRE(!owner->executions && !owner->ordinary && !owner->resets);
     REQUIRE(pl_render_image_prepared(preparation, &image, &target) == PL_RENDERER_PREPARE_OK);
+    REQUIRE(pl_dispatch_text_builds() == text_builds);
     forbid_compile = false;
     REQUIRE(!owner->ordinary && !owner->resets);
     if (hook) {
@@ -1104,10 +1112,14 @@ static void test_frame_access(pl_gpu gpu, struct pl_frame image, bool neighbors)
     prev_access = (struct frame_access) {0};
     next_access = (struct frame_access) {0};
     forbid_compile = true;
-    REQUIRE(pl_render_image_prepared(p, &image, &target) == PL_RENDERER_PREPARE_OK);
+    uint64_t text_builds = pl_dispatch_text_builds();
+    for (int i = 0; i < 3; i++)
+        REQUIRE(pl_render_image_prepared(p, &image, &target) == PL_RENDERER_PREPARE_OK);
+    // Steady-state frames with acquired inputs rebuild no shader text.
+    REQUIRE(pl_dispatch_text_builds() == text_builds);
     forbid_compile = false;
-    REQUIRE(input_access.acquired == 1 && input_access.released == 1);
-    REQUIRE(target_access.acquired == 1 && target_access.released == 1);
+    REQUIRE(input_access.acquired == 3 && input_access.released == 3);
+    REQUIRE(target_access.acquired == 3 && target_access.released == 3);
     pl_renderer_prepare_destroy(&p);
     REQUIRE(owner->refs == 1);
     pl_buf_destroy(gpu, &owner->output);

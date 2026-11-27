@@ -322,13 +322,17 @@ PL_API void pl_dispatch_prepared_destroy(pl_dispatch_prepared *prepared);
 // Read-only exact identity check for manifest preflight. Both handles must
 // belong to the same destination dispatch. Does not consume either handle,
 // compile, allocate GPU resources, update uniforms or submit GPU work.
+// Identity is the pass signature (a hash of the complete shader text) plus the
+// normalized numeric fields, layouts and specialization data.
 // A rejected comparison logs its first differing normalized field and the
 // actual/expected values at warning level. Shader text reports a bounded excerpt
 // at the first differing byte. Successful comparisons emit no diagnostic.
 PL_API bool pl_dispatch_prepared_matches(pl_dispatch_description description,
                                          pl_dispatch_prepared prepared);
 
-// Rebuild and validate the exact normalized identity before any GPU submission.
+// Validate the exact normalized identity before any GPU submission. An
+// unchanged pass is accepted from its signature without materializing shader
+// text; text is rebuilt only to log the difference of a rejected identity.
 // Uniform values/bindings may change; shader, specialization and layout changes
 // return NOT_READY, with no compilation or synchronous repair. The prepared
 // entry must belong to dp. OK means submitted, not GPU completion. These are

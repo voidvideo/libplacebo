@@ -607,6 +607,44 @@ static enum pl_dispatch_result prepared_dispatch(pl_renderer_preparation p,
         result = finish ? pl_dispatch_finish_prepared(dp, p->passes.elem[index].ready, finish)
                         : compute ? pl_dispatch_compute_prepared(dp, p->passes.elem[index].ready, compute)
                                   : pl_dispatch_vertex_prepared(dp, p->passes.elem[index].ready, vertex);
+    } else if (p->checking) {
+        // Preflight accepts an unchanged pass from its signature. Shader text
+        // is rebuilt only for the diagnostic of a rejected pass.
+        if (index >= p->passes.num || p->passes.elem[index].destination != dp) {
+            // The graph changed; a valid description still reports NOT_READY.
+            pl_dispatch_description desc = NULL;
+            failure = "dispatch description rejected";
+            result = finish ? pl_dispatch_describe_finish(dp, finish, target, &desc)
+                            : compute ? pl_dispatch_describe_compute(dp, compute, &desc)
+                                      : pl_dispatch_describe_vertex(dp, vertex, target, &desc);
+            pl_dispatch_description_destroy(&desc);
+            if (result == PL_DISPATCH_OK) {
+                failure = index >= p->passes.num ? "dispatch pass count increased"
+                                                 : "dispatch owner changed";
+                result = PL_DISPATCH_NOT_READY;
+            }
+        } else {
+            pl_dispatch_prepared ready = p->passes.elem[index].ready;
+            pl_dispatch_description desc = NULL;
+            pl_dispatch_description *diag = p->snapshot.diagnostic ? &desc : NULL;
+            failure = "dispatch description rejected";
+            result = finish ? pl_dispatch_check_finish(dp, ready, finish, target, diag)
+                            : compute ? pl_dispatch_check_compute(dp, ready, compute, diag)
+                                      : pl_dispatch_check_vertex(dp, ready, vertex, target, diag);
+            if (result == PL_DISPATCH_NOT_READY)
+                failure = "dispatch description differs from compiled pass";
+            if (desc) {
+                const struct pl_renderer_prepare_diagnostic diagnostic = {
+                    .pass_index = index,
+                    .expected = pl_dispatch_prepared_params(ready),
+                    .actual = pl_dispatch_description_params(desc),
+                    .expected_inputs = p->passes.elem[index].diagnostic_inputs,
+                    .actual_inputs = diagnostic_inputs(p),
+                };
+                p->snapshot.diagnostic(p->snapshot.owner, &diagnostic);
+                pl_dispatch_description_destroy(&desc);
+            }
+        }
     } else {
         pl_dispatch_description desc = NULL;
         failure = "dispatch description rejected";
@@ -614,35 +652,11 @@ static enum pl_dispatch_result prepared_dispatch(pl_renderer_preparation p,
                         : compute ? pl_dispatch_describe_compute(dp, compute, &desc)
                                   : pl_dispatch_describe_vertex(dp, vertex, target, &desc);
         if (result == PL_DISPATCH_OK) {
-            if (p->checking) {
-                if (index >= p->passes.num) {
-                    failure = "dispatch pass count increased";
-                    result = PL_DISPATCH_NOT_READY;
-                } else if (p->passes.elem[index].destination != dp) {
-                    failure = "dispatch owner changed";
-                    result = PL_DISPATCH_NOT_READY;
-                } else if (!pl_dispatch_prepared_matches(desc, p->passes.elem[index].ready)) {
-                    failure = "dispatch description differs from compiled pass";
-                    result = PL_DISPATCH_NOT_READY;
-                    if (p->snapshot.diagnostic) {
-                        const struct pl_renderer_prepare_diagnostic diagnostic = {
-                            .pass_index = index,
-                            .expected = pl_dispatch_prepared_params(p->passes.elem[index].ready),
-                            .actual = pl_dispatch_description_params(desc),
-                            .expected_inputs = p->passes.elem[index].diagnostic_inputs,
-                            .actual_inputs = diagnostic_inputs(p),
-                        };
-                        p->snapshot.diagnostic(p->snapshot.owner, &diagnostic);
-                    }
-                }
-                pl_dispatch_description_destroy(&desc);
-            } else {
-                PL_ARRAY_APPEND(p, p->passes, (struct prepared_render_pass) {
-                    .destination = dp, .description = desc,
-                    .diagnostic_inputs = p->snapshot.diagnostic ? diagnostic_inputs(p)
-                        : (struct pl_renderer_dispatch_inputs) {0},
-                });
-            }
+            PL_ARRAY_APPEND(p, p->passes, (struct prepared_render_pass) {
+                .destination = dp, .description = desc,
+                .diagnostic_inputs = p->snapshot.diagnostic ? diagnostic_inputs(p)
+                    : (struct pl_renderer_dispatch_inputs) {0},
+            });
         }
     }
     if (result != PL_DISPATCH_OK) {
@@ -6222,12 +6236,30 @@ enum pl_renderer_prepare_result pl_renderer_preflight_image(pl_renderer_preparat
     return preflight_image(p, image, target, 0);
 }
 
+// Whether acquiring these frames can run a callback, and so change their
+// bindings or metadata.
+static bool frames_acquire(const struct pl_frame *image, const struct pl_frame *target)
+{
+    if (target && target->acquire)
+        return true;
+    if (!image)
+        return false;
+    return image->acquire || (image->prev && image->prev->acquire) ||
+           (image->next && image->next->acquire) ||
+           (image->enhancement_layer && image->enhancement_layer->acquire);
+}
+
 static enum pl_renderer_prepare_result render_image_prepared(pl_renderer_preparation p,
     const struct pl_frame *image, const struct pl_frame *target, uint64_t signature)
 {
-    enum pl_renderer_prepare_result result = preflight_image(p, image, target, signature);
-    if (result != PL_RENDERER_PREPARE_OK)
-        return result;
+    enum pl_renderer_prepare_result result;
+    // An acquire callback runs only after the unacquired frame passes preflight.
+    // Without one, acquisition changes nothing and one preflight suffices.
+    if (frames_acquire(image, target)) {
+        result = preflight_image(p, image, target, signature);
+        if (result != PL_RENDERER_PREPARE_OK)
+            return result;
+    }
     struct pass_state access = {
         .rr = p->rr, .params = p->snapshot.params,
         .image = image ? *image : (struct pl_frame) {0}, .src_ref = image ? 0 : -1,

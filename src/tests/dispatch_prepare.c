@@ -2,6 +2,7 @@
 #include <libplacebo/vulkan.h>
 #include <libplacebo/shaders/custom.h>
 #include "pass_prepare_helpers.h"
+#include "dispatch.h"
 
 static _Thread_local bool describe_only, forbid_compile;
 static struct pl_gpu_fns original;
@@ -242,9 +243,13 @@ static void test_sampled(pl_gpu gpu, pl_dispatch dp, pl_tex reference, pl_tex ou
         before_compile = atomic_load(&translations);
         before_pipeline = atomic_load(&pipelines);
         forbid_compile = true;
+        // An unchanged pass is accepted from its signature, without
+        // materializing shader text.
+        uint64_t text_builds = pl_dispatch_text_builds();
         sh = sampled(dp, source, NULL, sampling, gain);
         REQUIRE(pl_dispatch_finish_prepared(dp, pass,
             pl_dispatch_params(.shader = &sh, .target = output)) == PL_DISPATCH_OK);
+        REQUIRE(pl_dispatch_text_builds() == text_builds);
         forbid_compile = false;
         read_pixels(gpu, output, actual);
         REQUIRE_MEMEQ(actual, expected, sizeof(actual));
@@ -311,10 +316,13 @@ static enum pl_dispatch_result run_compute(pl_dispatch dp, pl_dispatch_prepared 
     pl_buf output, uint32_t runtime, uint32_t specialization)
 {
     forbid_compile = true;
+    uint64_t text_builds = pl_dispatch_text_builds();
     pl_shader sh = compute_shader(dp, output, NULL, runtime, specialization);
     enum pl_dispatch_result result = pl_dispatch_compute_prepared(dp, pass,
         pl_dispatch_compute_params(.shader = &sh, .dispatch_size = {1,1,1}));
     REQUIRE(!sh);
+    if (result == PL_DISPATCH_OK)
+        REQUIRE(pl_dispatch_text_builds() == text_builds);
     forbid_compile = false;
     return result;
 }
@@ -424,8 +432,11 @@ static void test_compute(pl_gpu gpu, pl_dispatch dp)
     REQUIRE(!atomic_load(&mismatch_logged));
     before_runs = atomic_load(&runs);
     describe_only = true; // mismatches must not even upload uniforms
+    uint64_t text_builds = pl_dispatch_text_builds();
     REQUIRE(run_compute(dp, pass, output, 5, 8) == PL_DISPATCH_NOT_READY);
     REQUIRE(atomic_load(&mismatch_logged));
+    // The rejected identity rebuilds its text once, for the diagnostic.
+    REQUIRE(pl_dispatch_text_builds() == text_builds + 1);
     REQUIRE(atomic_load(&runs) == before_runs);
     describe_only = false;
     pl_dispatch other = pl_dispatch_create(gpu->log, gpu);
@@ -684,7 +695,12 @@ static void test_static_text(pl_gpu gpu, pl_dispatch dp, pl_tex output)
     pl_dispatch_prepared pass = take(&request);
     int before_compile = atomic_load(&translations), before_pipeline = atomic_load(&pipelines);
     forbid_compile = true;
+    // The pass signature identifies static text by its address, so equal
+    // text behind another pointer is a different prepared identity.
     sh = static_color(dp, second);
+    REQUIRE(pl_dispatch_finish_prepared(dp, pass,
+        pl_dispatch_params(.shader = &sh, .target = output)) == PL_DISPATCH_NOT_READY);
+    sh = static_color(dp, first);
     REQUIRE(pl_dispatch_finish_prepared(dp, pass,
         pl_dispatch_params(.shader = &sh, .target = output)) == PL_DISPATCH_OK);
     forbid_compile = false;

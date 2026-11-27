@@ -27,6 +27,14 @@
 #define MAX_PASSES 100
 #define MIN_AGE 10
 
+// Number of shader texts materialized by any dispatch (see dispatch.h).
+static atomic_uint_fast64_t text_builds;
+
+uint64_t pl_dispatch_text_builds(void)
+{
+    return atomic_load_explicit(&text_builds, memory_order_relaxed);
+}
+
 enum {
     TMP_PRELUDE,   // GLSL version, global definitions, etc.
     TMP_MAIN,      // main GLSL shader body
@@ -151,6 +159,7 @@ struct pl_dispatch_prepared_t {
 enum dispatch_mode {
     DISPATCH_SYNC,
     DISPATCH_DESCRIBE,
+    DISPATCH_CHECK,    // preflight against a prepared entry; never executes
     DISPATCH_PREPARED,
 };
 
@@ -160,6 +169,12 @@ struct dispatch_build {
     pl_dispatch_prepared prepared;
     enum pl_dispatch_result result;
 };
+
+// Description and preflight accept descriptor metadata without GPU resources.
+static bool build_describes(const struct dispatch_build *build)
+{
+    return build->mode == DISPATCH_DESCRIBE || build->mode == DISPATCH_CHECK;
+}
 
 static const struct pl_tex_params *desc_texture(const struct pl_shader_desc *sd)
 {
@@ -881,17 +896,23 @@ static bool match_text(pl_dispatch dp, const char *section, const char *field, i
 }
 
 // Compare normalized fields, never caller pointer values or struct padding.
-static bool pass_matches(pl_dispatch dp, const struct pass *a, const struct pass *b)
+// `x` holds the parameters of `a`; it may be unmaterialized when `text` is
+// false, in which case shader text and identifier names are not compared
+// (the pass signature covers them). Only `report` logs the first difference.
+static bool fields_match(pl_dispatch dp, const struct pass *a,
+                         const struct pl_pass_params *x, const struct pass *b,
+                         bool text, bool report)
 {
-    const struct pl_pass_params *x = &a->params, *y = &b->params;
+    const struct pl_pass_params *y = &b->params;
     int index = -1;
     const char *section = "pass";
 #define MATCH_FIELD(actual, expected) do { \
     if ((actual) != (expected)) \
-        return mismatch_number(dp, section, #actual, index, (actual), (expected)); \
+        return report && mismatch_number(dp, section, #actual, index, (actual), (expected)); \
 } while (0)
 #define MATCH_TEXT(actual, expected) do { \
-    if (!match_text(dp, section, #actual, index, (actual), (expected))) return false; \
+    if (text && (report ? !match_text(dp, section, #actual, index, (actual), (expected)) \
+                        : strcmp((actual), (expected)) != 0)) return false; \
 } while (0)
     MATCH_FIELD(a->num_vars, b->num_vars);
     MATCH_FIELD(a->ubo_size, b->ubo_size);
@@ -942,6 +963,8 @@ static bool pass_matches(pl_dispatch dp, const struct pass *a, const struct pass
         const uint8_t *expected = (const uint8_t *) y->constant_data + w->offset;
         if (!memcmp(actual, expected, pl_var_type_size(v->type)))
             continue;
+        if (!report)
+            return false;
         for (size_t byte = 0; byte < pl_var_type_size(v->type); byte++) {
             if (actual[byte] != expected[byte]) {
                 PL_WARN(dp, "Prepared dispatch mismatch: field=constant_data index=%d byte=%zu "
@@ -979,6 +1002,24 @@ static bool pass_matches(pl_dispatch dp, const struct pass *a, const struct pass
 #undef MATCH_FIELD
 #undef MATCH_TEXT
     return true;
+}
+
+// An unchanged pass is identified by its signature, which hashes the complete
+// shader text, together with the numeric fields the text does not encode.
+static bool identity_matches(pl_dispatch dp, const struct pass *a,
+                             const struct pl_pass_params *x, const struct pass *b)
+{
+    return a->signature == b->signature && fields_match(dp, a, x, b, false, false);
+}
+
+// Diagnostic for a rejected identity: both passes must be materialized.
+static void report_mismatch(pl_dispatch dp, const struct pass *a, const struct pass *b)
+{
+    if (fields_match(dp, a, &a->params, b, true, true)) {
+        PL_WARN(dp, "Prepared dispatch mismatch: section=pass field=signature index=-1 "
+                "actual=%llu expected=%llu", (unsigned long long) a->signature,
+                (unsigned long long) b->signature);
+    }
 }
 
 static bool pass_resources(pl_dispatch dp, struct pass *pass)
@@ -1023,7 +1064,7 @@ static bool dispatch_inputs(pl_dispatch dp, pl_shader sh, struct dispatch_build 
     // Preparation descriptions require an unambiguous originating GPU.
     if (SH_GPU(sh) != dp->gpu && (SH_GPU(sh) || build->mode != DISPATCH_SYNC))
         return false;
-    if (build->mode == DISPATCH_PREPARED) {
+    if (build->mode == DISPATCH_PREPARED || build->mode == DISPATCH_CHECK) {
         if (!build->prepared) {
             build->result = PL_DISPATCH_NOT_READY;
             return false;
@@ -1033,7 +1074,7 @@ static bool dispatch_inputs(pl_dispatch dp, pl_shader sh, struct dispatch_build 
     }
     for (int i = 0; i < sh->descs.num; i++) {
         const struct pl_shader_desc *sd = &sh->descs.elem[i];
-        if (!sd->binding.object && build->mode != DISPATCH_DESCRIBE)
+        if (!sd->binding.object && !build_describes(build))
             return false;
         switch (sd->desc.type) {
         case PL_DESC_SAMPLED_TEX:
@@ -1280,7 +1321,31 @@ static struct pass *finalize_pass(pl_dispatch dp, pl_shader sh,
         return p;
     }
 
-    // Materialize owned source text for a new synchronous or strict entry.
+    pass->ubo_desc = (struct pl_shader_desc) {0};
+    pass->ubo_size = ubo_size;
+    pass->quad = params.type == PL_PASS_RASTER && !vparams;
+    params.constant_data = constant_data;
+
+    // Prepared execution and preflight accept an unchanged pass from its
+    // signature, without materializing or comparing shader text.
+    struct pass *ready = NULL;
+    if (build->mode == DISPATCH_PREPARED || build->mode == DISPATCH_CHECK) {
+        ready = build->prepared->entry;
+        if (identity_matches(dp, pass, &params, ready)) {
+            pass_destroy(dp, pass);
+            if (build->mode == DISPATCH_CHECK) {
+                build->result = PL_DISPATCH_OK;
+                return NULL;
+            }
+            if (ready->ubo)
+                sh->descs.elem[ready->ubo_index].binding.object = ready->ubo;
+            return ready;
+        }
+    }
+
+    // Materialize owned source text for a new entry, or for the diagnostic
+    // of a rejected prepared identity.
+    atomic_fetch_add_explicit(&text_builds, 1, memory_order_relaxed);
     if (vert_builder) {
         pl_str vert = pl_str_builder_exec(vert_builder);
         params.vertex_shader = (char *) vert.buf;
@@ -1302,28 +1367,21 @@ static struct pass *finalize_pass(pl_dispatch dp, pl_shader sh,
 
     pass->params = pl_pass_params_copy(pass, &params);
     pass->params.constant_data = constant_data;
-    pass->ubo_desc = (struct pl_shader_desc) {0};
-    pass->ubo_size = ubo_size;
-    pass->quad = params.type == PL_PASS_RASTER && !vparams;
 
-    if (build->mode == DISPATCH_DESCRIBE) {
+    if (ready) {
+        report_mismatch(dp, pass, ready);
+        build->result = PL_DISPATCH_NOT_READY;
+        if (build->mode != DISPATCH_CHECK || !build->description)
+            goto error;
+    }
+
+    if (build_describes(build)) {
         pl_dispatch_description desc = pl_alloc_ptr(NULL, desc);
         *desc = (struct pl_dispatch_description_t) { .owner = dp, .entry = pass };
         *build->description = desc;
-        build->result = PL_DISPATCH_OK;
+        if (!ready)
+            build->result = PL_DISPATCH_OK;
         return NULL;
-    }
-
-    if (build->mode == DISPATCH_PREPARED) {
-        struct pass *ready = build->prepared->entry;
-        if (!pass_matches(dp, pass, ready)) {
-            build->result = PL_DISPATCH_NOT_READY;
-            goto error;
-        }
-        pass_destroy(dp, pass);
-        if (ready->ubo)
-            sh->descs.elem[ready->ubo_index].binding.object = ready->ubo;
-        return ready;
     }
 
     pass->pass = pl_pass_create(dp->gpu, &params);
@@ -1687,7 +1745,7 @@ static enum pl_dispatch_result dispatch_finish(pl_dispatch dp,
     }
 
     const struct pl_tex_params *tpars = params->target ? &params->target->params : target;
-    if (!tpars || !tpars->format || (!params->target && build->mode != DISPATCH_DESCRIBE))
+    if (!tpars || !tpars->format || (!params->target && !build_describes(build)))
         goto error;
     if (tpars->w <= 0 || tpars->h <= 0 ||
         pl_tex_params_dimension(*tpars) != 2 || !tpars->renderable) {
@@ -1974,7 +2032,7 @@ static enum pl_dispatch_result dispatch_vertex(pl_dispatch dp,
     }
 
     const struct pl_tex_params *tpars = params->target ? &params->target->params : target;
-    if (!tpars || !tpars->format || (!params->target && build->mode != DISPATCH_DESCRIBE))
+    if (!tpars || !tpars->format || (!params->target && !build_describes(build)))
         goto error;
     if (tpars->w <= 0 || tpars->h <= 0 ||
         pl_tex_params_dimension(*tpars) != 2 || !tpars->renderable) {
@@ -2264,7 +2322,12 @@ bool pl_dispatch_prepared_matches(pl_dispatch_description description,
                     description && prepared && description->owner == prepared->owner);
         return false;
     }
-    return pass_matches(description->owner, description->entry, prepared->entry);
+    pl_dispatch dp = description->owner;
+    const struct pass *a = description->entry, *b = prepared->entry;
+    if (identity_matches(dp, a, &a->params, b))
+        return true;
+    report_mismatch(dp, a, b);
+    return false;
 }
 
 void pl_dispatch_prepared_destroy(pl_dispatch_prepared *ptr)
@@ -2275,6 +2338,42 @@ void pl_dispatch_prepared_destroy(pl_dispatch_prepared *ptr)
     pass_destroy(prepared->owner, prepared->entry);
     pl_free(prepared);
     *ptr = NULL;
+}
+
+enum pl_dispatch_result pl_dispatch_check_finish(pl_dispatch dp,
+    pl_dispatch_prepared prepared, const struct pl_dispatch_params *params,
+    const struct pl_tex_params *target, pl_dispatch_description *diagnostic)
+{
+    if (diagnostic)
+        *diagnostic = NULL;
+    struct dispatch_build build = {
+        .mode = DISPATCH_CHECK, .prepared = prepared, .description = diagnostic,
+    };
+    return dispatch_finish(dp, params, target, &build);
+}
+
+enum pl_dispatch_result pl_dispatch_check_compute(pl_dispatch dp,
+    pl_dispatch_prepared prepared, const struct pl_dispatch_compute_params *params,
+    pl_dispatch_description *diagnostic)
+{
+    if (diagnostic)
+        *diagnostic = NULL;
+    struct dispatch_build build = {
+        .mode = DISPATCH_CHECK, .prepared = prepared, .description = diagnostic,
+    };
+    return dispatch_compute(dp, params, &build);
+}
+
+enum pl_dispatch_result pl_dispatch_check_vertex(pl_dispatch dp,
+    pl_dispatch_prepared prepared, const struct pl_dispatch_vertex_params *params,
+    const struct pl_tex_params *target, pl_dispatch_description *diagnostic)
+{
+    if (diagnostic)
+        *diagnostic = NULL;
+    struct dispatch_build build = {
+        .mode = DISPATCH_CHECK, .prepared = prepared, .description = diagnostic,
+    };
+    return dispatch_vertex(dp, params, target, &build);
 }
 
 enum pl_dispatch_result pl_dispatch_finish_prepared(pl_dispatch dp,
