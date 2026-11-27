@@ -1311,14 +1311,15 @@ PL_API void pl_pass_destroy(pl_gpu gpu, pl_pass *pass);
 
 // Asynchronous complete-pass preparation. Unlike pl_pass_create(), submission
 // never compiles on the caller thread. Only explicitly supported backends (at
-// present Vulkan) accept requests. There is one worker per GPU and admission
-// allows at most 64 outstanding requests (including unclaimed ready results).
+// present Vulkan) accept requests. Each GPU starts up to four worker threads
+// (one fewer than the processor count, at least one) and admission allows at
+// most 64 outstanding requests (including unclaimed ready results).
 //
 // GPU, formats and the attached cache must outlive all requests and prepared
 // passes. Release requests and destroy prepared passes before GPU destruction;
 // GPU teardown joins outstanding worker work. Do not replace/free the attached
 // cache while preparation is outstanding. GPU destruction must not race any
-// public GPU/request operations. Log callbacks may run on the worker.
+// public GPU/request operations. Log callbacks may run on a worker.
 //
 // Each request has one caller-side owner: serialize submit/poll/take/cancel/
 // release operations. Synchronizing a transfer to another owner is permitted.

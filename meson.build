@@ -12,9 +12,11 @@ project('libplacebo', ['c', 'cpp'],
     7,
     # API version
     # Keep the upstream API in the leading digits and reserve four trailing
-    # digits for VoidVideo ABI revisions. Exclude the five VoidVideo entries
-    # from the upstream changelog count.
+    # digits for VoidVideo ABI revisions. Exclude the seven VoidVideo entries
+    # (voidvideo-0 to voidvideo-6) from the upstream changelog count, and
+    # encode the latest VoidVideo revision in the trailing digits.
     ({
+      'voidvideo-6': 'GPU-ordered mixer completion and present stage trace; remove unused public entry points',
       'voidvideo-5': 'give external mixers the ordinary variable frame window',
       'voidvideo-4': 'preserve explicit one-element buffer arrays',
       'voidvideo-3': 'connect external mixers to prepared source caches and output',
@@ -397,7 +399,7 @@ project('libplacebo', ['c', 'cpp'],
       '3': '',
       '2': '',
       '1': '',
-    }.keys().length() - 6) * 10000 + 5,
+    }.keys().length() - 7) * 10000 + 6,
     # Fix version
     0)
 )
