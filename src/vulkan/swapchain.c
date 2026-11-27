@@ -76,6 +76,9 @@ struct priv {
     atomic_int frame_state;
     bool feedback_device_supported;
     bool feedback_surface_supported;
+    VkPresentStageFlagsEXT feedback_supported_stages;
+    pl_vulkan_present_stage_trace_cb stage_callback;
+    void *stage_priv;
     bool feedback_host_clock_supported;
     VkTimeDomainKHR feedback_host_time_domain;
     enum pl_swapchain_present_clock feedback_clock;
@@ -104,9 +107,17 @@ void pl_vulkan_swapchain_set_present_trace(pl_swapchain sw,
 }
 
 
+void pl_vulkan_swapchain_set_present_stage_trace(pl_swapchain sw,
+    pl_vulkan_present_stage_trace_cb callback, void *priv)
+{
+    struct priv *p = PL_PRIV(sw);
+    p->stage_callback = callback;
+    p->stage_priv = priv;
+}
+
 static struct pl_swapchain_present_clock_correlation
 calibrate_present_clock(struct priv *p, VkTimeDomainKHR time_domain,
-                        uint64_t time_domain_id)
+                        uint64_t time_domain_id, VkPresentStageFlagBitsEXT stage)
 {
     struct pl_swapchain_present_clock_correlation result = {0};
     struct vk_ctx *vk = p->vk;
@@ -124,7 +135,7 @@ calibrate_present_clock(struct priv *p, VkTimeDomainKHR time_domain,
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CALIBRATED_TIMESTAMP_INFO_EXT,
         .swapchain = p->current->swapchain,
         .presentStage = time_domain == VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT
-            ? VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT : 0,
+            ? stage : 0,
         .timeDomainId = time_domain_id,
     };
     const bool swapchain_local =
@@ -821,6 +832,7 @@ static bool update_swapchain_info(struct priv *p, VkSwapchainCreateInfoKHR *info
         return false;
     }
     caps = surface_caps.surfaceCapabilities;
+    p->feedback_supported_stages = timing_support.presentStageQueries;
     p->feedback_surface_supported = p->feedback_device_supported &&
         timing_support.presentTimingSupported && present_id_support.presentId2Supported &&
         (timing_support.presentStageQueries &
@@ -1490,10 +1502,15 @@ static enum pl_swapchain_submit_result vk_sw_submit_frame_ex(
         .swapchainCount = 1,
         .pPresentIds = &present_id,
     };
+    const VkPresentStageFlagsEXT diagnostic_stages =
+        VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT |
+        VK_PRESENT_STAGE_REQUEST_DEQUEUED_BIT_EXT |
+        VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT;
     VkPresentTimingInfoEXT timing_info = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT,
         .timeDomainId = p->feedback_clock_id,
-        .presentStageQueries = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT,
+        .presentStageQueries = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT |
+            (p->stage_callback ? p->feedback_supported_stages & diagnostic_stages : 0),
         .targetTimeDomainPresentStage =
             p->feedback_clock == PL_SWAPCHAIN_PRESENT_CLOCK_PRESENT_STAGE_LOCAL
                 ? VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT : 0,
@@ -1621,12 +1638,12 @@ static int vk_sw_poll_present_feedback(
     uint32_t count = PL_MIN(properties.presentationTimingCount,
                             (uint32_t) (max_feedback - written));
     VkPastPresentationTimingEXT *timings = pl_calloc_ptr(tmp, count, timings);
-    VkPresentStageTimeEXT *stages = pl_calloc_ptr(tmp, count, stages);
+    VkPresentStageTimeEXT *stages = pl_calloc_ptr(tmp, count * 3, stages);
     for (uint32_t i = 0; i < count; i++) {
         timings[i] = (VkPastPresentationTimingEXT) {
             .sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT,
-            .presentStageCount = 1,
-            .pPresentStages = &stages[i],
+            .presentStageCount = 3,
+            .pPresentStages = &stages[i * 3],
         };
     }
     properties.presentationTimingCount = count;
@@ -1665,7 +1682,37 @@ static int vk_sw_poll_present_feedback(
             correlation_domain = timings[i].timeDomain;
             correlation_domain_id = timings[i].timeDomainId;
             correlation = calibrate_present_clock(
-                p, correlation_domain, correlation_domain_id);
+                p, correlation_domain, correlation_domain_id,
+                VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT);
+        }
+
+        if (p->stage_callback) {
+            const VkPresentStageFlagBitsEXT requested[] = {
+                VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT,
+                VK_PRESENT_STAGE_REQUEST_DEQUEUED_BIT_EXT,
+                VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT,
+            };
+            for (size_t k = 0; k < PL_ARRAY_SIZE(requested); k++) {
+                struct pl_vulkan_present_stage_trace event = {
+                    .token = token,
+                    .present_id = timings[i].presentId,
+                    .supported_stages = p->feedback_supported_stages,
+                    .stage = requested[k],
+                    .feedback = {
+                        .token = token,
+                        .clock = vk_present_feedback_map_clock(timings[i].timeDomain),
+                        .clock_id = timings[i].timeDomainId,
+                    },
+                };
+                for (uint32_t n = 0; n < timings[i].presentStageCount; n++) {
+                    if (timings[i].pPresentStages[n].stage == requested[k])
+                        event.feedback.timestamp = timings[i].pPresentStages[n].time;
+                }
+                if (event.feedback.timestamp)
+                    event.feedback.correlation = calibrate_present_clock(
+                        p, timings[i].timeDomain, timings[i].timeDomainId, requested[k]);
+                p->stage_callback(p->stage_priv, &event);
+            }
         }
 
         out_feedback[written++] = (struct pl_swapchain_present_feedback) {

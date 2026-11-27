@@ -514,6 +514,20 @@ PL_API void pl_vulkan_swapchain_set_present_trace(pl_swapchain sw,
 
 
 
+// Optional per-present diagnostic stage timestamps. Supported stages are reported
+// even when a requested stage is unavailable (timestamp == 0). Configure only
+// between swapchain calls. The callback must not block or re-enter libplacebo.
+struct pl_vulkan_present_stage_trace {
+    uint64_t token, present_id;
+    VkPresentStageFlagsEXT supported_stages;
+    VkPresentStageFlagBitsEXT stage;
+    struct pl_swapchain_present_feedback feedback;
+};
+typedef void (*pl_vulkan_present_stage_trace_cb)(void *priv,
+    const struct pl_vulkan_present_stage_trace *event);
+PL_API void pl_vulkan_swapchain_set_present_stage_trace(pl_swapchain sw,
+    pl_vulkan_present_stage_trace_cb callback, void *priv);
+
 // Vulkan interop API, for sharing a single VkDevice (and associated vulkan
 // resources) directly with the API user. The use of this API is a bit sketchy
 // and requires careful communication of Vulkan API state.

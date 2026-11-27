@@ -2,6 +2,7 @@
 // native calls. Renaming public backend entry points avoids duplicate exports.
 #define pl_vulkan_create_swapchain test_create_swapchain
 #define pl_vulkan_swapchain_set_present_trace test_set_present_trace
+#define pl_vulkan_swapchain_set_present_stage_trace test_set_present_stage_trace
 #define pl_vulkan_swapchain_request_exclusive test_request_exclusive
 #define pl_vulkan_swapchain_set_exclusive_target test_set_exclusive_target
 #define pl_vulkan_swapchain_exclusive_status test_exclusive_status
