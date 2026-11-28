@@ -899,6 +899,7 @@ static pl_str pl_stage_to_mp(enum pl_hook_stage stage)
     case PL_HOOK_GAMUT_MAP:
     case PL_HOOK_COLOR_CONVERT:
     case PL_HOOK_TONE_MAP:     return pl_str0(""); // programmatic replacement only
+    case PL_HOOK_MAPPED:       return pl_str0(""); // programmatic hooks only
     };
 
     pl_unreachable();

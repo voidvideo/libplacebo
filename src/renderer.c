@@ -3191,7 +3191,7 @@ static bool pass_finish_colors(struct pass_state *pass, const struct pl_color_do
                                const struct pl_color_map_args *mapping);
 
 // Tone/gamut-map once, then either complete source color or retain linear RGB.
-static bool pass_prepare_colors(struct pass_state *pass)
+static bool pass_map_colors(struct pass_state *pass)
 {
     const struct pl_render_params *params = pass->params;
     const struct pl_frame *image = &pass->image;
@@ -3352,6 +3352,15 @@ static bool pass_prepare_colors(struct pass_state *pass)
 
     img->color = mapped_color(target, params);
     return !pl_shader_is_failed(sh);
+}
+
+// Map source colors, then run the MAPPED stage once on every path.
+static bool pass_prepare_colors(struct pass_state *pass)
+{
+    if (!pass_map_colors(pass))
+        return false;
+    pass_hook(pass, &pass->img, PL_HOOK_MAPPED);
+    return !pass->img.sh || !pl_shader_is_failed(pass->img.sh);
 }
 
 // Finish a native linear source/mix exactly once, before output representation.
