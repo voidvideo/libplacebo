@@ -36,19 +36,8 @@ enum pl_pass_prepare_phase pl_dispatch_prepare_failure_phase(pl_dispatch_prepara
 // Internal read-only description for renderer preflight diagnostics.
 const struct pl_pass_params *pl_dispatch_prepared_params(pl_dispatch_prepared prepared);
 
-// Renderer preflight against a prepared entry. Validates the dispatch exactly
-// like the matching `pl_dispatch_*_prepared` call without compiling, executing
-// or submitting anything, and consumes the shader. An unchanged pass is
-// accepted from its signature without materializing shader text. On a
-// rejected identity, the text is materialized only to log the first
-// difference; NOT_READY then also returns that rebuilt description in
-// `*diagnostic` when it is non-NULL (owned by the caller).
-enum pl_dispatch_result pl_dispatch_check_finish(pl_dispatch dp,
-    pl_dispatch_prepared prepared, const struct pl_dispatch_params *params,
-    const struct pl_tex_params *target, pl_dispatch_description *diagnostic);
-enum pl_dispatch_result pl_dispatch_check_compute(pl_dispatch dp,
-    pl_dispatch_prepared prepared, const struct pl_dispatch_compute_params *params,
-    pl_dispatch_description *diagnostic);
+// Renderer preflight of a prepared vertex pass; the finish and compute
+// variants are public (`pl_dispatch_check_finish`, `pl_dispatch_check_compute`).
 enum pl_dispatch_result pl_dispatch_check_vertex(pl_dispatch dp,
     pl_dispatch_prepared prepared, const struct pl_dispatch_vertex_params *params,
     const struct pl_tex_params *target, pl_dispatch_description *diagnostic);

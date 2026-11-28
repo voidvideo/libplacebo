@@ -329,6 +329,20 @@ PL_API void pl_dispatch_prepared_destroy(pl_dispatch_prepared *prepared);
 PL_API bool pl_dispatch_prepared_matches(pl_dispatch_description description,
                                          pl_dispatch_prepared prepared);
 
+// Preflight against a prepared entry without describing the pass again.
+// Validates the dispatch exactly like the matching `pl_dispatch_*_prepared`
+// call without compiling, executing or submitting anything, and consumes the
+// shader. An unchanged pass is accepted from its signature without
+// materializing shader text. On a rejected identity, the text is materialized
+// only to log the first difference; NOT_READY then also returns that rebuilt
+// description in `*diagnostic` when it is non-NULL (owned by the caller).
+PL_API enum pl_dispatch_result pl_dispatch_check_finish(pl_dispatch dp,
+    pl_dispatch_prepared prepared, const struct pl_dispatch_params *params,
+    const struct pl_tex_params *target, pl_dispatch_description *diagnostic);
+PL_API enum pl_dispatch_result pl_dispatch_check_compute(pl_dispatch dp,
+    pl_dispatch_prepared prepared, const struct pl_dispatch_compute_params *params,
+    pl_dispatch_description *diagnostic);
+
 // Validate the exact normalized identity before any GPU submission. An
 // unchanged pass is accepted from its signature without materializing shader
 // text; text is rebuilt only to log the difference of a rejected identity.

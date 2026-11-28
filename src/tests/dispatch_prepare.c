@@ -246,6 +246,12 @@ static void test_sampled(pl_gpu gpu, pl_dispatch dp, pl_tex reference, pl_tex ou
         // An unchanged pass is accepted from its signature, without
         // materializing shader text.
         uint64_t text_builds = pl_dispatch_text_builds();
+        // The public preflight accepts it the same way, with no text build.
+        sh = sampled(dp, source, NULL, sampling, gain);
+        REQUIRE(pl_dispatch_check_finish(dp, pass,
+            pl_dispatch_params(.shader = &sh, .target = output), &output->params, NULL) == PL_DISPATCH_OK);
+        REQUIRE(!sh);
+        REQUIRE(pl_dispatch_text_builds() == text_builds);
         sh = sampled(dp, source, NULL, sampling, gain);
         REQUIRE(pl_dispatch_finish_prepared(dp, pass,
             pl_dispatch_params(.shader = &sh, .target = output)) == PL_DISPATCH_OK);
@@ -424,6 +430,13 @@ static void test_compute(pl_gpu gpu, pl_dispatch dp)
     int before_compile = atomic_load(&translations), before_pipeline = atomic_load(&pipelines);
     atomic_store(&mismatch_logged, false);
     for (uint32_t runtime = 5; runtime <= 9; runtime += 4) {
+        // The public preflight accepts the unchanged pass without a text build.
+        uint64_t check_builds = pl_dispatch_text_builds();
+        pl_shader checked = compute_shader(dp, output, NULL, runtime, 7);
+        REQUIRE(pl_dispatch_check_compute(dp, pass, pl_dispatch_compute_params(
+            .shader = &checked, .dispatch_size = {1,1,1}), NULL) == PL_DISPATCH_OK);
+        REQUIRE(!checked);
+        REQUIRE(pl_dispatch_text_builds() == check_builds);
         REQUIRE(run_compute(dp, pass, output, runtime, 7) == PL_DISPATCH_OK);
         uint32_t value = 0;
         REQUIRE(pl_buf_read(gpu, output, 0, &value, sizeof(value)));
