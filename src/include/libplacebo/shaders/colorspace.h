@@ -412,6 +412,13 @@ struct pl_color_domain {
     float linear_scale;
 };
 
+// Pure representation conversion, without clipping, tone or gamut mapping.
+// Adjacent linear matrices are composed on the CPU. Matching domains emit
+// nothing. Input/output descriptors are borrowed for this call.
+PL_API void pl_shader_color_convert_ex(pl_shader sh,
+                                       const struct pl_color_domain *src,
+                                       const struct pl_color_domain *dst);
+
 // Execution arguments for the `pl_shader_color_map_ex` call. Distinct from
 // `pl_color_map_params` because it is filled by internally-provided execution
 // metadata, instead of user-tunable aesthetic parameters.

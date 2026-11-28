@@ -236,14 +236,6 @@ void sh_color_transform(pl_shader sh, const pl_transform3x3 *transform);
 void sh_color_matrix(pl_shader sh, pl_matrix3x3 matrix);
 void sh_color_transform_flush(pl_shader sh);
 
-// Pure representation conversion, without clipping, tone or gamut mapping.
-// Adjacent linear matrices are composed on the CPU. Matching domains emit
-// nothing. Input/output descriptors are borrowed for this call. Transfer
-// decode/encode only, with linear light at libplacebo's absolute scale
-// (1 = PL_COLOR_SDR_WHITE). Used by the renderer and color mapping.
-void pl_shader_color_convert_ex(pl_shader sh, const struct pl_color_domain *src,
-                                const struct pl_color_domain *dst);
-
 // Underlying function for appending text to a shader
 #define sh_append(sh, buf, ...) \
     do { \
