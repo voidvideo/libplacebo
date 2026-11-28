@@ -165,6 +165,9 @@ enum pl_hook_stage {
     PL_HOOK_TONE_MAP        = 1 << 16,
     PL_HOOK_GAMUT_MAP       = 1 << 17,
     PL_HOOK_COLOR_CONVERT   = 1 << 18,
+    // After tone mapping and color conversion, before the source cache and
+    // blending. Runs once per source frame.
+    PL_HOOK_MAPPED          = 1 << 19,
 };
 
 // Returns true if a given hook stage is resizable
@@ -191,6 +194,7 @@ static inline bool pl_hook_stage_resizable(enum pl_hook_stage stage) {
     case PL_HOOK_TONE_MAP:
     case PL_HOOK_GAMUT_MAP:
     case PL_HOOK_COLOR_CONVERT:
+    case PL_HOOK_MAPPED:
         return false;
     }
 
