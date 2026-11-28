@@ -3339,13 +3339,15 @@ static bool pass_map_colors(struct pass_state *pass)
     return !pl_shader_is_failed(sh);
 }
 
-// Map source colors, then run the MAPPED stage once on every path.
+// Map source colors, then run the MAPPED stage once on every path. A hook
+// may return a texture; callers continue from a shader either way.
 static bool pass_prepare_colors(struct pass_state *pass)
 {
     if (!pass_map_colors(pass))
         return false;
     pass_hook(pass, &pass->img, PL_HOOK_MAPPED);
-    return !pass->img.sh || !pl_shader_is_failed(pass->img.sh);
+    pl_shader sh = img_sh(pass, &pass->img);
+    return sh && !pl_shader_is_failed(sh);
 }
 
 // Finish a native linear source/mix exactly once, before output representation.

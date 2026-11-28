@@ -30,6 +30,31 @@ static struct pl_hook_res color_passthrough(void *priv, const struct pl_hook_par
     };
 }
 
+// A texture-input hook may return its input texture unchanged.
+static struct pl_hook_res texture_passthrough(void *priv, const struct pl_hook_params *params)
+{
+    record(priv, params->stage);
+    REQUIRE(params->tex);
+    return (struct pl_hook_res) {
+        .output = PL_HOOK_SIG_TEX,
+        .tex = params->tex,
+        .repr = params->repr,
+        .color = params->color,
+        .components = params->components,
+        .rect = params->rect,
+    };
+}
+
+static void check_pixels(pl_gpu gpu, pl_tex tex, const float expected[4])
+{
+    float got[4 * 4 * 4];
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = tex, .ptr = got)));
+    for (int i = 0; i < 16; i++) {
+        for (int c = 0; c < 4; c++)
+            REQUIRE_FEQ(got[4 * i + c], expected[c], 1e-3);
+    }
+}
+
 static struct pl_hook_res observe(void *priv, const struct pl_hook_params *params)
 {
     record(priv, params->stage);
@@ -138,6 +163,24 @@ int main(void)
     };
     REQUIRE(pl_render_image_mix(rr, &mix, &target, &params));
     check_order(&order);
+
+    // A MAPPED hook returning a texture leaves both paths a shader to finish.
+    struct order_log mapped = {0};
+    const struct pl_hook texture_hook = {
+        .stages = PL_HOOK_MAPPED, .input = PL_HOOK_SIG_TEX,
+        .hook = texture_passthrough, .priv = &mapped, .signature = 300,
+    };
+    const struct pl_hook *texture_list[] = {&texture_hook};
+    const struct pl_render_params texture_params = {.hooks = texture_list, .num_hooks = 1};
+    printf("- texture result, single image\n");
+    REQUIRE(pl_render_image(rr, &image, &target, &texture_params));
+    check_pixels(gpu, output, pixel);
+    printf("- texture result, frame mix\n");
+    pl_renderer_flush_cache(rr);
+    signature = 8;
+    REQUIRE(pl_render_image_mix(rr, &mix, &target, &texture_params));
+    check_pixels(gpu, output, pixel);
+    REQUIRE_CMP(mapped.count, ==, 2, "d");
 
     pl_renderer_destroy(&rr);
     pl_tex_destroy(gpu, &source);
