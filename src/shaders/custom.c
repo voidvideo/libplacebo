@@ -19,6 +19,55 @@
 
 #include <libplacebo/shaders/custom.h>
 
+// Markers stay within the custom body's lexical scope. Parse even when
+// profiling is disabled so malformed annotations fail consistently.
+static bool custom_profile_body(pl_shader sh, const char *body)
+{
+    unsigned section = 0;
+    bool open = false;
+    while (*body) {
+        const char *end = strchr(body, '\n');
+        if (!end) end = body + strlen(body);
+        const char *start = body;
+        while (start < end && (*start == ' ' || *start == '\t')) start++;
+        const char *trim = end;
+        while (trim > start && (trim[-1] == ' ' || trim[-1] == '\t' || trim[-1] == '\r')) trim--;
+        const char begin[] = "//!PROFILE_BEGIN";
+        const char finish[] = "//!PROFILE_END";
+        if (trim - start >= sizeof(begin) - 1 &&
+            !strncmp(start, begin, sizeof(begin) - 1) &&
+            (trim - start == sizeof(begin) - 1 || start[sizeof(begin) - 1] == ' ' ||
+             start[sizeof(begin) - 1] == '\t')) {
+            const char *name = start + sizeof(begin) - 1;
+            while (name < trim && (*name == ' ' || *name == '\t')) name++;
+            if (open || name == trim) {
+                PL_ERR(sh, "Invalid custom shader profile begin (nested or empty)");
+                return false;
+            }
+            char *label = pl_strndup0(NULL, name, trim - name);
+            section = pl_shader_profile_begin(sh, label);
+            pl_free(label);
+            open = true;
+        } else if (trim - start == sizeof(finish) - 1 &&
+                   !strncmp(start, finish, sizeof(finish) - 1)) {
+            if (!open) {
+                PL_ERR(sh, "Custom shader profile end has no begin");
+                return false;
+            }
+            pl_shader_profile_end(sh, section);
+            open = false;
+        } else {
+            GLSL("%.*s\n", (int) (end - body), body);
+        }
+        body = *end ? end + 1 : end;
+    }
+    if (open) {
+        PL_ERR(sh, "Custom shader profile begin has no end");
+        return false;
+    }
+    return true;
+}
+
 bool pl_shader_custom(pl_shader sh, const struct pl_custom_shader *params)
 {
     if (params->compute) {
@@ -77,12 +126,10 @@ bool pl_shader_custom(pl_shader sh, const struct pl_custom_shader *params)
             }
         }
 
-        GLSL("// pl_shader_custom \n"
-             "%s                  \n"
-             "{                   \n"
-             "%s                  \n"
-             "}                   \n",
-             output_decl, params->body);
+        GLSL("// pl_shader_custom\n%s\n{\n", output_decl);
+        if (!custom_profile_body(sh, params->body))
+            return false;
+        GLSL("}\n");
     }
 
     return true;

@@ -2,7 +2,37 @@
 #include "shaders.h"
 
 #include <libplacebo/dummy.h>
+#include <libplacebo/shaders/custom.h>
 #include <libplacebo/renderer.h>
+
+static void custom_profile_marker_tests(pl_log log)
+{
+    const char *invalid[] = {
+        "//!PROFILE_END\n",
+        "//!PROFILE_BEGIN missing-end\ncolor = vec4(1.0);\n",
+        "//!PROFILE_BEGIN outer\n//!PROFILE_BEGIN inner\n//!PROFILE_END\n",
+        "//!PROFILE_BEGIN   \r\n//!PROFILE_END\n",
+    };
+    for (int i = 0; i < PL_ARRAY_SIZE(invalid); i++) {
+        pl_shader sh = pl_shader_alloc(log, NULL);
+        REQUIRE(!pl_shader_custom(sh, &(struct pl_custom_shader) {
+            .input = PL_SHADER_SIG_NONE, .output = PL_SHADER_SIG_COLOR,
+            .body = invalid[i],
+        }));
+        pl_shader_free(&sh);
+    }
+    pl_shader sh = pl_shader_alloc(log, NULL);
+    REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+        .input = PL_SHADER_SIG_NONE, .output = PL_SHADER_SIG_COLOR,
+        .body = "  //!PROFILE_BEGIN sample\r\nvec4 saved = vec4(0.5);\n"
+                "//!PROFILE_END\ncolor = saved;",
+    }));
+    const struct pl_shader_res *res = pl_shader_finalize(sh);
+    REQUIRE(res && res->info->num_sections == 0);
+    REQUIRE(strstr(res->glsl, "color = saved;") != NULL);
+    REQUIRE(strstr(res->glsl, "PROFILE_BEGIN") == NULL);
+    pl_shader_free(&sh);
+}
 
 static void matrix_chain_tests(pl_log log)
 {
@@ -129,6 +159,7 @@ static void color_transform_tests(pl_log log, pl_gpu gpu)
 int main()
 {
     pl_log log = pl_test_logger();
+    custom_profile_marker_tests(log);
     matrix_chain_tests(log);
     pl_gpu gpu = pl_gpu_dummy_create(log, NULL);
     color_transform_tests(log, gpu);

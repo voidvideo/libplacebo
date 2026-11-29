@@ -61,6 +61,15 @@ struct pl_custom_shader {
     // Note: For ease of development it can be useful to have the main logic
     // live inside a helper function defined as part of `header`, and specify
     // the `body` as a single line that simply calls the helper function.
+    // Optional whole-line profiling markers inside body:
+    //   //!PROFILE_BEGIN name
+    //   ... GLSL statements ...
+    //   //!PROFILE_END
+    // Pairs must be non-nested and in the same lexical/control-flow region.
+    // Markers do not introduce a scope or a separate GPU pass. They use the
+    // existing shader-clock profiler; samples are ticks, not elapsed pass time.
+    // When profiling is disabled, markers emit no instrumentation. Unmatched,
+    // nested or empty-name pairs fail pl_shader_custom in either mode.
     const char *body;
     enum pl_shader_sig input;
     enum pl_shader_sig output;

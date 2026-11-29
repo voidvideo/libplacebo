@@ -563,7 +563,7 @@ static void pl_indirect_dispatch_tests(pl_gpu gpu)
 // Exercise real library operations, rather than merely checking that an
 // instrumented shader compiles. Empty callbacks must not pass this test.
 static const char *const timing_names[] = {
-    "sample source", "linearize source", "encode output",
+    "sample source", "linearize source", "encode output", "custom scale", "custom restore",
 };
 
 struct section_timing_test {
@@ -625,6 +625,15 @@ static pl_shader section_timing_shader(pl_dispatch dp, pl_tex source, bool compu
     scope = pl_shader_profile_begin(sh, timing_names[2]);
     pl_shader_delinearize(sh, &pl_color_space_srgb);
     pl_shader_profile_end(sh, scope);
+    REQUIRE(pl_shader_custom(sh, &(struct pl_custom_shader) {
+        .input = PL_SHADER_SIG_COLOR, .output = PL_SHADER_SIG_COLOR,
+        .body = "//!PROFILE_BEGIN custom scale\n"
+                "vec4 saved = color; color *= 2.0;\n"
+                "//!PROFILE_END\n"
+                "//!PROFILE_BEGIN custom restore\n"
+                "color = (color + saved * 2.0) * 0.25;\n"
+                "//!PROFILE_END\n",
+    }));
     return sh;
 }
 
