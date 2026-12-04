@@ -582,6 +582,20 @@ static struct pl_renderer_dispatch_inputs diagnostic_inputs(pl_renderer_preparat
     return result;
 }
 
+// Execution must find the pass compiled for this position in the same
+// dispatch owner; anything else means the graph changed since preparation.
+static bool prepared_slot_matches(pl_renderer_preparation p, pl_dispatch dp, int index)
+{
+    if (index < p->passes.num && p->passes.elem[index].destination == dp)
+        return true;
+    PL_WARN(p->rr, "Prepared renderer rejection: phase=execute pass=%d prepared_passes=%d "
+            "owner_matches=%d frame_index=%u", index, p->passes.num,
+            index < p->passes.num && p->passes.elem[index].destination == dp,
+            (unsigned) p->shader_frame_index);
+    prepare_fail(p, PL_RENDERER_PREPARE_NOT_READY, "dispatch graph changed");
+    return false;
+}
+
 static enum pl_dispatch_result prepared_dispatch(pl_renderer_preparation p,
     pl_dispatch dp, const struct pl_dispatch_params *finish,
     const struct pl_dispatch_compute_params *compute,
@@ -596,12 +610,7 @@ static enum pl_dispatch_result prepared_dispatch(pl_renderer_preparation p,
     int index = p->pass_index++;
     const char *failure = "prepared dispatch execution rejected";
     if (p->executing) {
-        if (index >= p->passes.num || p->passes.elem[index].destination != dp) {
-            PL_WARN(p->rr, "Prepared renderer rejection: phase=execute pass=%d prepared_passes=%d "
-                    "owner_matches=%d frame_index=%u", index, p->passes.num,
-                    index < p->passes.num && p->passes.elem[index].destination == dp,
-                    (unsigned) p->shader_frame_index);
-            prepare_fail(p, PL_RENDERER_PREPARE_NOT_READY, "dispatch graph changed");
+        if (!prepared_slot_matches(p, dp, index)) {
             pl_dispatch_abort(dp, finish ? finish->shader : compute ? compute->shader : vertex->shader);
             return PL_DISPATCH_NOT_READY;
         }
@@ -670,6 +679,24 @@ static enum pl_dispatch_result prepared_dispatch(pl_renderer_preparation p,
                                                        : PL_RENDERER_PREPARE_FAILED, failure);
     }
     return result;
+}
+
+// A vertex pass with nothing to draw. Describing and preflight treat it as any
+// vertex pass, so it occupies the same prepared slot whether or not it has
+// geometry. Execution consumes the slot, checks that it belongs to this
+// dispatch owner, and issues no draw.
+static enum pl_dispatch_result prepared_vertex_nodraw(pl_renderer_preparation p,
+    pl_dispatch dp, const struct pl_tex_params *target,
+    const struct pl_dispatch_vertex_params *vertex)
+{
+    if (!p->executing || p->result != PL_RENDERER_PREPARE_OK)
+        return prepared_dispatch(p, dp, NULL, NULL, target, vertex);
+    if (!prepared_slot_matches(p, dp, p->pass_index++)) {
+        pl_dispatch_abort(dp, vertex->shader);
+        return PL_DISPATCH_NOT_READY;
+    }
+    pl_dispatch_abort(dp, vertex->shader);
+    return PL_DISPATCH_OK;
 }
 
 static enum pl_dispatch_result prepared_finish(void *priv, pl_dispatch dp,
@@ -1433,7 +1460,9 @@ static void draw_overlays(struct pass_state *pass, pl_tex fbo,
 
     for (int n = 0; n < num; n++) {
         struct pl_overlay ol = overlays[n];
-        if (!ol.num_parts)
+        // A prepared pass graph must not depend on whether an overlay has
+        // geometry, so an empty overlay still takes its pass slot.
+        if (!ol.num_parts && !pass->preparation)
             continue;
 
         if (!ol.coords) {
@@ -1597,7 +1626,10 @@ static void draw_overlays(struct pass_state *pass, pl_tex fbo,
             .index_fmt = PL_INDEX_UINT32,
         };
         bool ok = pass->preparation
-            ? prepared_dispatch(pass->preparation, rr->dp, NULL, NULL, fbo_params, &vertex) == PL_DISPATCH_OK
+            ? (ol.num_parts
+                   ? prepared_dispatch(pass->preparation, rr->dp, NULL, NULL, fbo_params, &vertex)
+                   : prepared_vertex_nodraw(pass->preparation, rr->dp, fbo_params, &vertex))
+                 == PL_DISPATCH_OK
             : pl_dispatch_vertex(rr->dp, &vertex);
 
         if (!ok) {

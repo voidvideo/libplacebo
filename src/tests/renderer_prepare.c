@@ -2445,6 +2445,81 @@ static void test_mastering_metadata_loss(pl_gpu gpu, struct pl_frame image,
     pl_tex_destroy(gpu, &reference);
 }
 
+// A source overlay keeps its prepared pass slot when its parts come and go, so
+// one prepared generation renders both without regeneration.
+static void test_overlay_presence(pl_gpu gpu, struct pl_frame image)
+{
+    pl_renderer renderer = pl_renderer_create(gpu->log, gpu);
+    pl_renderer native = pl_renderer_create(gpu->log, gpu);
+    const uint8_t red[4] = {255, 0, 0, 255};
+    pl_tex overlay_tex = pl_tex_create(gpu, pl_tex_params(
+        .w = 1, .h = 1, .format = pl_find_named_fmt(gpu, "rgba8"),
+        .sampleable = true, .initial_data = red));
+    pl_tex output = pl_tex_create(gpu, pl_tex_params(
+        .w = 8, .h = 8, .format = pl_find_named_fmt(gpu, "rgba8"),
+        .renderable = true, .host_readable = true, .blit_dst = true));
+    pl_tex reference = pl_tex_create(gpu, &output->params);
+    REQUIRE(overlay_tex && output && reference);
+
+    struct snapshot_owner *owner = new_snapshot(gpu, false);
+    owner->params.dither_params = NULL; // dither differs between prepared and native renders
+    struct pl_overlay_part part = {
+        .src = {0, 0, 1, 1}, .dst = {1, 1, 3, 3}, .color = {1, 1, 1, 1},
+    };
+    struct pl_overlay overlay = {
+        .tex = overlay_tex, .parts = &part, .num_parts = 1,
+        .coords = PL_OVERLAY_COORDS_SRC_FRAME,
+        .color = pl_color_space_srgb, .repr = pl_color_repr_rgb,
+    };
+    struct pl_frame with_overlay = image;
+    with_overlay.overlays = &overlay;
+    with_overlay.num_overlays = 1;
+    struct pl_frame target = frame(output), expected = frame(reference);
+
+    struct pl_renderer_snapshot snapshot = {
+        .params = &owner->params, .owner = owner, .retain = retain, .release = release,
+    };
+    pl_renderer_preparation p = NULL;
+    describing = true;
+    REQUIRE(pl_renderer_describe_image(renderer, &with_overlay, &target, &snapshot, &p) == PL_RENDERER_PREPARE_OK);
+    describing = false;
+    wait_prepared(p);
+
+    uint8_t with_parts[256], without_parts[256], none[256];
+    const float initial[4] = {0.2f, 0.3f, 0.4f, 1.0f};
+    for (int parts = 1; parts >= 0; parts--) {
+        overlay.num_parts = parts;
+        pl_tex_clear(gpu, output, initial);
+        describing = forbid_compile = true;
+        REQUIRE(pl_renderer_preflight_image(p, &with_overlay, &target) == PL_RENDERER_PREPARE_OK);
+        describing = false;
+        REQUIRE(pl_render_image_prepared(p, &with_overlay, &target) == PL_RENDERER_PREPARE_OK);
+        forbid_compile = false;
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = output, .ptr = parts ? with_parts : without_parts)));
+    }
+    pl_tex_clear(gpu, reference, initial);
+    // The unprepared renderer skips an overlay without parts. The reference
+    // keeps the overlay on the frame so both sides use the same pass structure
+    // (an image with overlays is composited through an intermediate).
+    overlay.num_parts = 0;
+    REQUIRE(pl_render_image(native, &with_overlay, &expected, &owner->params));
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = reference, .ptr = none)));
+    REQUIRE_MEMEQ(without_parts, none, sizeof(none));
+    REQUIRE(memcmp(with_parts, none, sizeof(none)) != 0);
+
+    pl_renderer_prepare_destroy(&p);
+    REQUIRE(owner->refs == 1);
+    pl_buf_destroy(gpu, &owner->output);
+    pl_dispatch_destroy(&owner->auxiliary);
+    free(owner);
+    pl_tex_destroy(gpu, &overlay_tex);
+    pl_tex_destroy(gpu, &output);
+    pl_tex_destroy(gpu, &reference);
+    pl_renderer_destroy(&renderer);
+    pl_renderer_destroy(&native);
+}
+
 int main(void)
 {
     pl_log log = pl_test_logger();
@@ -2597,6 +2672,7 @@ int main(void)
     test_renderer(gpu, dolby, 8, true, true);
     pl_tex_destroy(gpu, &enhancement_texture);
     test_empty_render(gpu, frame(source));
+    test_overlay_presence(gpu, frame(source));
     test_frame_access(gpu, frame(source), false);
     test_frame_access(gpu, frame(source), true);
     test_replacement_lifecycle(gpu, frame(source));
