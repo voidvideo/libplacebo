@@ -61,7 +61,9 @@ void vk_buf_barrier(pl_gpu gpu, struct vk_cmd *cmd, pl_buf buf,
         size = buf->params.size;
     }
 
-    if (last.access || src_qf != dst_qf) {
+    bool is_write = (access & vk_access_write) || export;
+    bool war = is_write && last.queue == cmd->queue && last.stage && !last.access;
+    if (last.access || war || src_qf != dst_qf) {
         vk_cmd_barrier(cmd, &(VkDependencyInfo) {
             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
             .bufferMemoryBarrierCount = 1,
@@ -70,7 +72,7 @@ void vk_buf_barrier(pl_gpu gpu, struct vk_cmd *cmd, pl_buf buf,
                 .srcStageMask = last.stage,
                 .srcAccessMask = last.access,
                 .dstStageMask = stage,
-                .dstAccessMask = access,
+                .dstAccessMask = (last.access || src_qf != dst_qf) ? access : 0,
                 .srcQueueFamilyIndex = src_qf,
                 .dstQueueFamilyIndex = dst_qf,
                 .buffer = buf_vk->mem.buf,

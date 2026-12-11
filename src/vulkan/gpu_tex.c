@@ -86,7 +86,11 @@ void vk_tex_barrier(pl_gpu gpu, struct vk_cmd *cmd, pl_tex tex,
         barr.srcStageMask |= wait_stage;
     }
 
-    if (is_trans || is_xfer || (last.access && !is_sync)) {
+    bool is_write = (access & vk_access_write) || is_trans || is_xfer || is_sync;
+    bool war = is_write && !is_sync && last.queue == cmd->queue && last.stage && !last.access;
+    if (is_trans || is_xfer || ((last.access || war) && !is_sync)) {
+        if (war && !is_trans && !is_xfer)
+            barr.dstAccessMask = 0;
         vk_cmd_barrier(cmd, &(VkDependencyInfo) {
             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
             .imageMemoryBarrierCount = 1,

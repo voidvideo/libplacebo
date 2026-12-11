@@ -6291,8 +6291,9 @@ static bool frames_acquire(const struct pl_frame *image, const struct pl_frame *
            (image->enhancement_layer && image->enhancement_layer->acquire);
 }
 
-static enum pl_renderer_prepare_result render_image_prepared(pl_renderer_preparation p,
-    const struct pl_frame *image, const struct pl_frame *target, uint64_t signature)
+static enum pl_renderer_prepare_result render_image_prepared_ex(pl_renderer_preparation p,
+    const struct pl_frame *image, const struct pl_frame *target, uint64_t signature,
+    bool skip_preflight)
 {
     enum pl_renderer_prepare_result result;
     // An acquire callback runs only after the unacquired frame passes preflight.
@@ -6301,6 +6302,7 @@ static enum pl_renderer_prepare_result render_image_prepared(pl_renderer_prepara
         result = preflight_image(p, image, target, signature);
         if (result != PL_RENDERER_PREPARE_OK)
             return result;
+        skip_preflight = false;
     }
     struct pass_state access = {
         .rr = p->rr, .params = p->snapshot.params,
@@ -6315,7 +6317,8 @@ static enum pl_renderer_prepare_result render_image_prepared(pl_renderer_prepara
     }
     // Acquisition can change bindings or metadata. Validate the acquired frame
     // before any prepared shader or hook runs, keeping ownership until execution ends.
-    result = preflight_image(p, image ? &access.image : NULL, &access.target, signature);
+    result = skip_preflight ? PL_RENDERER_PREPARE_OK
+                            : preflight_image(p, image ? &access.image : NULL, &access.target, signature);
     if (result == PL_RENDERER_PREPARE_OK) {
         p->executing = true;
         p->captures_valid = false;
@@ -6326,6 +6329,12 @@ static enum pl_renderer_prepare_result render_image_prepared(pl_renderer_prepara
     }
     pass_uninit(&access);
     return result;
+}
+
+static enum pl_renderer_prepare_result render_image_prepared(pl_renderer_preparation p,
+    const struct pl_frame *image, const struct pl_frame *target, uint64_t signature)
+{
+    return render_image_prepared_ex(p, image, target, signature, false);
 }
 
 enum pl_renderer_prepare_result pl_render_image_prepared(pl_renderer_preparation p,
@@ -6393,6 +6402,8 @@ retry:
             }
         }
     }
+    bool preflighted[MAX_MIX_FRAMES] = {0};
+    uint8_t preflighted_frame[MAX_MIX_FRAMES] = {0};
     for (int i = 0; i < count; i++) {
         if (slots[i] >= 0)
             continue;
@@ -6408,6 +6419,8 @@ retry:
                     continue;
                 slots[i] = j;
                 used[j] = true;
+                preflighted[i] = true;
+                preflighted_frame[i] = source->frame_index;
                 break;
             }
         }
@@ -6416,13 +6429,17 @@ retry:
     }
     struct cached_frame frames[MAX_MIX_FRAMES];
     uint8_t next_frame = p->frame_index;
+    uint8_t source_frame[MAX_MIX_FRAMES];
     for (int i = 0; i < count; i++) {
         pl_renderer_preparation source = p->sources[slots[i]];
-        source->frame_index = next_frame;
-        result = preflight_image(source, images->frames[indices[i]], target,
-                                 images->signatures[indices[i]]);
-        if (result != PL_RENDERER_PREPARE_OK)
-            return result;
+        source_frame[i] = next_frame;
+        if (!(preflighted[i] && preflighted_frame[i] == next_frame)) {
+            source->frame_index = next_frame;
+            result = preflight_image(source, images->frames[indices[i]], target,
+                                     images->signatures[indices[i]]);
+            if (result != PL_RENDERER_PREPARE_OK)
+                return result;
+        }
         next_frame = source->shader_frame_index;
         frames[i] = source->preview_frame;
         frames[i].signature = images->signatures[indices[i]];
@@ -6445,8 +6462,9 @@ retry:
     for (int i = 0; i < count; i++) {
         pl_renderer_preparation source = p->sources[slots[i]];
         source->frame_index = p->frame_index;
-        result = render_image_prepared(source, images->frames[indices[i]], target,
-                                       images->signatures[indices[i]]);
+        bool already_checked = source->frame_index == source_frame[i];
+        result = render_image_prepared_ex(source, images->frames[indices[i]], target,
+                                          images->signatures[indices[i]], already_checked);
         if (result != PL_RENDERER_PREPARE_OK)
             return result;
         p->frame_index = source->frame_index;
@@ -6487,9 +6505,13 @@ static enum pl_renderer_prepare_result render_temporal_mix(pl_renderer_preparati
 {
     if (!execute)
         return render_temporal_mix_inner(p, images, target, false);
-    enum pl_renderer_prepare_result result = render_temporal_mix_inner(p, images, target, false);
-    if (result != PL_RENDERER_PREPARE_OK)
-        return result;
+    if (!target)
+        return PL_RENDERER_PREPARE_INVALID;
+    if (target->acquire) {
+        enum pl_renderer_prepare_result result = render_temporal_mix_inner(p, images, target, false);
+        if (result != PL_RENDERER_PREPARE_OK)
+            return result;
+    }
     struct pass_state access = { .rr = p->rr, .target = *target };
     if (!acquire_frame(&access, &access.target, &access.acquired.target)) {
         pass_uninit(&access);
@@ -6500,7 +6522,7 @@ static enum pl_renderer_prepare_result render_temporal_mix(pl_renderer_preparati
     // succession by render_image_prepared, matching ordinary temporal rendering.
     acquired_target.acquire = NULL;
     acquired_target.release = NULL;
-    result = render_temporal_mix_inner(p, images, &acquired_target, true);
+    enum pl_renderer_prepare_result result = render_temporal_mix_inner(p, images, &acquired_target, true);
     pass_uninit(&access);
     return result;
 }

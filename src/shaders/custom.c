@@ -23,6 +23,17 @@
 // profiling is disabled so malformed annotations fail consistently.
 static bool custom_profile_body(pl_shader sh, const char *body)
 {
+    if (!strstr(body, "//!PROFILE_")) {
+        size_t len = strlen(body);
+        if (!len)
+            return true;
+        if (body[len - 1] == '\n')
+            GLSL("%s", body);
+        else
+            GLSL("%s\n", body);
+        return true;
+    }
+
     unsigned section = 0;
     bool open = false;
     while (*body) {
