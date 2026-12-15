@@ -647,6 +647,38 @@ static void color_scale(pl_shader sh, float scale, float offset)
     sh_color_transform(sh, &tr);
 }
 
+static bool is_dynamic_sdr_transfer(enum pl_color_transfer trc)
+{
+    switch (trc) {
+    case PL_COLOR_TRC_SRGB:
+    case PL_COLOR_TRC_BT_1886:
+    case PL_COLOR_TRC_GAMMA18:
+    case PL_COLOR_TRC_GAMMA20:
+    case PL_COLOR_TRC_UNKNOWN:
+    case PL_COLOR_TRC_GAMMA22:
+    case PL_COLOR_TRC_GAMMA24:
+    case PL_COLOR_TRC_GAMMA26:
+    case PL_COLOR_TRC_GAMMA28:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static float sdr_gamma_exponent(enum pl_color_transfer trc)
+{
+    switch (trc) {
+    case PL_COLOR_TRC_GAMMA18: return 1.8f;
+    case PL_COLOR_TRC_GAMMA20: return 2.0f;
+    case PL_COLOR_TRC_UNKNOWN:
+    case PL_COLOR_TRC_GAMMA22: return 2.2f;
+    case PL_COLOR_TRC_GAMMA24: return 2.4f;
+    case PL_COLOR_TRC_GAMMA26: return 2.6f;
+    case PL_COLOR_TRC_GAMMA28: return 2.8f;
+    default: pl_unreachable();
+    }
+}
+
 void pl_shader_linearize(pl_shader sh, const struct pl_color_space *csp)
 {
     if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
@@ -678,6 +710,37 @@ void pl_shader_linearize(pl_shader sh, const struct pl_color_space *csp)
     GLSL("// pl_shader_linearize \n");
     if (csp->transfer != PL_COLOR_TRC_SCRGB)
         GLSL("color.rgb = max(color.rgb, 0.0); \n");
+
+    if (SH_PARAMS(sh).dynamic_constants && is_dynamic_sdr_transfer(csp->transfer)) {
+        float thresh = -1.0f, lin_slope = 0.0f;
+        float pow_scale = 1.0f, pow_offset = 0.0f, gamma = 2.4f;
+        float out_scale = csp_max - csp_min, out_offset = csp_min;
+
+        if (csp->transfer == PL_COLOR_TRC_SRGB) {
+            thresh = 0.04045f;
+            lin_slope = 1.0f / 12.92f;
+            pow_scale = 1.0f / 1.055f;
+            pow_offset = 0.055f / 1.055f;
+        } else if (csp->transfer == PL_COLOR_TRC_BT_1886) {
+            const float lb = powf(csp_min, 1/2.4f);
+            const float lw = powf(csp_max, 1/2.4f);
+            out_scale = powf(lw - lb, 2.4f);
+            out_offset = 0.0f;
+            pow_offset = lb / (lw - lb);
+        } else {
+            gamma = sdr_gamma_exponent(csp->transfer);
+        }
+
+        GLSL("color.rgb = mix(color.rgb * vec3("$"),                       \n"
+             "                pow(color.rgb * vec3("$") + vec3("$"),       \n"
+             "                    vec3("$")),                              \n"
+             "                lessThan(vec3("$"), color.rgb));             \n"
+             "color.rgb = "$" * color.rgb + vec3("$");                     \n",
+             SH_FLOAT(lin_slope), SH_FLOAT(pow_scale), SH_FLOAT(pow_offset),
+             SH_FLOAT(gamma), SH_FLOAT(thresh),
+             SH_FLOAT(out_scale), SH_FLOAT(out_offset));
+        return;
+    }
 
     switch (csp->transfer) {
     case PL_COLOR_TRC_SRGB:
@@ -782,12 +845,8 @@ void pl_shader_linearize(pl_shader sh, const struct pl_color_space *csp)
     pl_unreachable();
 
 scale_out:
-    if (csp->transfer == PL_COLOR_TRC_SRGB && SH_PARAMS(sh).dynamic_constants) {
-        GLSL("color.rgb = "$" * color.rgb + vec3("$"); \n",
-             SH_FLOAT(csp_max - csp_min), SH_FLOAT(csp_min));
-    } else if (csp_max != 1 || csp_min != 0) {
+    if (csp_max != 1 || csp_min != 0)
         color_scale(sh, csp_max - csp_min, csp_min);
-    }
 }
 
 void pl_shader_delinearize(pl_shader sh, const struct pl_color_space *csp)
@@ -814,10 +873,42 @@ void pl_shader_delinearize(pl_shader sh, const struct pl_color_space *csp)
     csp_min = pl_signal_black(csp_min, PL_HDR_NORM);
 
     GLSL("// pl_shader_delinearize \n");
+    if (SH_PARAMS(sh).dynamic_constants && is_dynamic_sdr_transfer(csp->transfer)) {
+        float in_scale = 1.0f / (csp_max - csp_min);
+        float in_offset = -csp_min / (csp_max - csp_min);
+        float thresh = -1.0f, lin_slope = 0.0f;
+        float pow_scale = 1.0f, inv_gamma = 1.0f / 2.4f, pow_offset = 0.0f;
+
+        if (csp->transfer == PL_COLOR_TRC_SRGB) {
+            thresh = 0.0031308f;
+            lin_slope = 12.92f;
+            pow_scale = 1.055f;
+            pow_offset = -0.055f;
+        } else if (csp->transfer == PL_COLOR_TRC_BT_1886) {
+            const float lb = powf(csp_min, 1/2.4f);
+            const float lw = powf(csp_max, 1/2.4f);
+            const float a = powf(lw - lb, 2.4f);
+            in_scale = 1.0f / a;
+            in_offset = 0.0f;
+            pow_offset = -(lb / (lw - lb));
+        } else {
+            inv_gamma = 1.0f / sdr_gamma_exponent(csp->transfer);
+        }
+
+        GLSL("color.rgb = max("$" * color.rgb + vec3("$"), 0.0);           \n"
+             "color.rgb = mix(color.rgb * vec3("$"),                       \n"
+             "                vec3("$") * pow(color.rgb, vec3("$"))        \n"
+             "                    + vec3("$"),                             \n"
+             "                lessThanEqual(vec3("$"), color.rgb));        \n",
+             SH_FLOAT(in_scale), SH_FLOAT(in_offset),
+             SH_FLOAT(lin_slope), SH_FLOAT(pow_scale), SH_FLOAT(inv_gamma),
+             SH_FLOAT(pow_offset), SH_FLOAT(thresh));
+        return;
+    }
+
     if (pl_color_space_is_black_scaled(csp) &&
         csp->transfer != PL_COLOR_TRC_HLG &&
-        (csp_max != 1 || csp_min != 0 ||
-         (csp->transfer == PL_COLOR_TRC_SRGB && SH_PARAMS(sh).dynamic_constants)))
+        (csp_max != 1 || csp_min != 0))
     {
         GLSL("color.rgb = "$" * color.rgb + vec3("$"); \n",
              SH_FLOAT(1 / (csp_max - csp_min)),
@@ -1882,16 +1973,15 @@ static void color_convert(pl_shader sh, const struct pl_color_domain *src,
                           const struct pl_color_domain *dst,
                           const pl_matrix3x3 *linear_transform);
 
-// SDR reference edits and transient mastering metadata can cross an exact
-// identity without changing the conversion program. Dynamic sRGB/BT.1886
-// callers retain that identity as a uniform instead of changing shader layout.
+// SDR transfer, primaries, and reference edits can cross an exact identity
+// without changing the conversion program. Dynamic callers retain that
+// identity and primaries matrix as uniforms instead of changing shader layout.
 static bool dynamic_sdr_conversion(pl_shader sh, const struct pl_color_space *src,
-                                    const struct pl_color_space *dst)
+                                   const struct pl_color_space *dst)
 {
     return SH_PARAMS(sh).dynamic_constants &&
-           (src->transfer == PL_COLOR_TRC_SRGB || src->transfer == PL_COLOR_TRC_BT_1886) &&
-           src->transfer == dst->transfer &&
-           src->primaries == dst->primaries;
+           is_dynamic_sdr_transfer(src->transfer) &&
+           is_dynamic_sdr_transfer(dst->transfer);
 }
 
 void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *params,
@@ -2664,8 +2754,11 @@ static void color_convert(pl_shader sh, const struct pl_color_domain *src,
             pl_matrix3x3_mul(&to, linear_transform);
         pl_matrix3x3_mul(&to, &from);
     }
-    if (memcmp(&to, &pl_matrix3x3_identity, sizeof(to)))
+    if (dynamic_sdr) {
+        GLSL("color.rgb = "$" * color.rgb; \n", SH_MAT3(to));
+    } else if (memcmp(&to, &pl_matrix3x3_identity, sizeof(to))) {
         sh_color_matrix(sh, to);
+    }
     if (dst->working_space == PL_COLOR_WORKING_IPT ||
         dst->working_space == PL_COLOR_WORKING_JZAZBZ) {
         float m2 = dst->working_space == PL_COLOR_WORKING_JZAZBZ ? 1.7 * PQ_M2 : PQ_M2;

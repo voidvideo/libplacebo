@@ -117,6 +117,132 @@ int main(void)
         }
         pl_dispatch_prepared_destroy(&prepared);
     }
+    // Dynamic SDR transfers (sRGB, BT.1886, Gamma 1.8..2.8) and primaries
+    // transitions must share one prepared program and match specialized shaders.
+    {
+        const enum pl_color_transfer sdr_transfers[] = {
+            PL_COLOR_TRC_BT_1886, PL_COLOR_TRC_GAMMA18, PL_COLOR_TRC_GAMMA20,
+            PL_COLOR_TRC_GAMMA22, PL_COLOR_TRC_GAMMA24, PL_COLOR_TRC_GAMMA26,
+            PL_COLOR_TRC_GAMMA28, PL_COLOR_TRC_SRGB,
+        };
+        const enum pl_color_primaries sdr_primaries[] = {
+            PL_COLOR_PRIM_BT_709, PL_COLOR_PRIM_BT_2020, PL_COLOR_PRIM_DISPLAY_P3,
+        };
+        pl_dispatch_prepared prepared = NULL;
+        for (int p = 0; p < PL_ARRAY_SIZE(sdr_primaries); p++) {
+            for (int t = 0; t < PL_ARRAY_SIZE(sdr_transfers); t++) {
+                const float luma_pairs[][2] = {
+                    {PL_COLOR_HDR_BLACK, 203.0f},
+                    {0.05f, 100.0f},
+                };
+                for (int l = 0; l < PL_ARRAY_SIZE(luma_pairs); l++) {
+                    struct pl_color_space target = {
+                        .primaries = sdr_primaries[p],
+                        .transfer = sdr_transfers[t],
+                        .hdr = {.min_luma = luma_pairs[l][0], .max_luma = luma_pairs[l][1]},
+                    };
+                    pl_shader sh = shader(dp, gpu, source, pl_color_space_srgb, target, true);
+                    pl_dispatch_description desc = NULL;
+                    REQUIRE(pl_dispatch_describe_finish(dp, pl_dispatch_params(.shader = &sh),
+                                                        &params, &desc) == PL_DISPATCH_OK);
+                    if (!prepared) prepared = prepare(&desc);
+                    else {
+                        REQUIRE(pl_dispatch_prepared_matches(desc, prepared));
+                        pl_dispatch_description_destroy(&desc);
+                    }
+                    sh = shader(dp, gpu, source, pl_color_space_srgb, target, false);
+                    REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = reference)));
+                    sh = shader(dp, gpu, source, pl_color_space_srgb, target, true);
+                    REQUIRE(pl_dispatch_finish_prepared(dp, prepared,
+                        pl_dispatch_params(.shader = &sh, .target = output)) == PL_DISPATCH_OK);
+                    float expected[PL_ARRAY_SIZE(pixels)][4], actual[PL_ARRAY_SIZE(pixels)][4];
+                    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = reference, .ptr = expected)));
+                    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = output, .ptr = actual)));
+                    for (int i = 0; i < PL_ARRAY_SIZE(pixels); i++)
+                        for (int c = 0; c < 4; c++)
+                            REQUIRE(fabsf(expected[i][c] - actual[i][c]) < 2e-5f);
+                }
+            }
+        }
+        pl_dispatch_prepared_destroy(&prepared);
+
+        // HDR PQ -> all SDR transfers via pl_shader_color_map must share one program.
+        struct pl_color_space hdr_in = pl_color_space_hdr10;
+        hdr_in.hdr.min_luma = 0.005f;
+        hdr_in.hdr.max_luma = 1000.0f;
+        for (int t = 0; t < PL_ARRAY_SIZE(sdr_transfers); t++) {
+            struct pl_color_space target = {
+                .primaries = PL_COLOR_PRIM_BT_709,
+                .transfer = sdr_transfers[t],
+                .hdr = {.min_luma = 0.05f, .max_luma = 100.0f},
+            };
+            pl_shader sh = shader(dp, gpu, source, hdr_in, target, true);
+            pl_dispatch_description desc = NULL;
+            REQUIRE(pl_dispatch_describe_finish(dp, pl_dispatch_params(.shader = &sh),
+                                                &params, &desc) == PL_DISPATCH_OK);
+            if (!prepared) prepared = prepare(&desc);
+            else {
+                REQUIRE(pl_dispatch_prepared_matches(desc, prepared));
+                pl_dispatch_description_destroy(&desc);
+            }
+            sh = shader(dp, gpu, source, hdr_in, target, false);
+            REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = reference)));
+            sh = shader(dp, gpu, source, hdr_in, target, true);
+            REQUIRE(pl_dispatch_finish_prepared(dp, prepared,
+                pl_dispatch_params(.shader = &sh, .target = output)) == PL_DISPATCH_OK);
+            float expected[PL_ARRAY_SIZE(pixels)][4], actual[PL_ARRAY_SIZE(pixels)][4];
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = reference, .ptr = expected)));
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = output, .ptr = actual)));
+            for (int i = 0; i < PL_ARRAY_SIZE(pixels); i++)
+                for (int c = 0; c < 4; c++)
+                    REQUIRE(fabsf(expected[i][c] - actual[i][c]) < 2e-5f);
+        }
+        pl_dispatch_prepared_destroy(&prepared);
+
+        // Linearizing all SDR transfers -> linear must share one program.
+        for (int t = 0; t < PL_ARRAY_SIZE(sdr_transfers); t++) {
+            struct pl_color_domain in_dom = {
+                .color = {
+                    .primaries = PL_COLOR_PRIM_BT_709,
+                    .transfer = sdr_transfers[t],
+                    .hdr = {.min_luma = 0.05f, .max_luma = 100.0f},
+                },
+            };
+            struct pl_color_domain out_dom = {
+                .color = {.primaries = PL_COLOR_PRIM_BT_709, .transfer = PL_COLOR_TRC_LINEAR},
+            };
+            pl_shader sh = pl_dispatch_begin(dp);
+            pl_shader_reset(sh, pl_shader_params(.gpu = gpu, .dynamic_constants = true));
+            REQUIRE(pl_shader_sample_nearest(sh, pl_sample_src(.tex = source)));
+            pl_shader_color_convert_ex(sh, &in_dom, &out_dom);
+            pl_dispatch_description desc = NULL;
+            REQUIRE(pl_dispatch_describe_finish(dp, pl_dispatch_params(.shader = &sh),
+                                                &params, &desc) == PL_DISPATCH_OK);
+            if (!prepared) prepared = prepare(&desc);
+            else {
+                REQUIRE(pl_dispatch_prepared_matches(desc, prepared));
+                pl_dispatch_description_destroy(&desc);
+            }
+            sh = pl_dispatch_begin(dp);
+            pl_shader_reset(sh, pl_shader_params(.gpu = gpu, .dynamic_constants = false));
+            REQUIRE(pl_shader_sample_nearest(sh, pl_sample_src(.tex = source)));
+            pl_shader_color_convert_ex(sh, &in_dom, &out_dom);
+            REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(.shader = &sh, .target = reference)));
+            sh = pl_dispatch_begin(dp);
+            pl_shader_reset(sh, pl_shader_params(.gpu = gpu, .dynamic_constants = true));
+            REQUIRE(pl_shader_sample_nearest(sh, pl_sample_src(.tex = source)));
+            pl_shader_color_convert_ex(sh, &in_dom, &out_dom);
+            REQUIRE(pl_dispatch_finish_prepared(dp, prepared,
+                pl_dispatch_params(.shader = &sh, .target = output)) == PL_DISPATCH_OK);
+            float expected[PL_ARRAY_SIZE(pixels)][4], actual[PL_ARRAY_SIZE(pixels)][4];
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = reference, .ptr = expected)));
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(.tex = output, .ptr = actual)));
+            for (int i = 0; i < PL_ARRAY_SIZE(pixels); i++)
+                for (int c = 0; c < 4; c++)
+                    REQUIRE(fabsf(expected[i][c] - actual[i][c]) < 2e-5f);
+        }
+        pl_dispatch_prepared_destroy(&prepared);
+    }
     pl_dispatch_destroy(&dp);
     pl_tex_destroy(gpu, &source); pl_tex_destroy(gpu, &output); pl_tex_destroy(gpu, &reference);
     pl_vulkan_destroy(&vk); pl_log_destroy(&log);
