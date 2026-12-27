@@ -16,11 +16,25 @@ int main(void)
     XSync(display, False);
     pl_log log = pl_test_logger();
     pl_vk_inst inst = pl_vk_inst_create(log, pl_vk_inst_params(
+        .debug = true,
+        .debug_extra = false,
         .get_proc_addr = vkGetInstanceProcAddr,
         .extensions = (const char *[]) {
             VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_XLIB_SURFACE_EXTENSION_NAME,
         },
         .num_extensions = 2,
+        .opt_extensions = (const char *[]) {
+            VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
+            VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME,
+#ifdef VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME
+            VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME,
+#endif
+        },
+        .num_opt_extensions = 2
+#ifdef VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME
+            + 1
+#endif
+            ,
     ));
     REQUIRE(inst);
     PFN_vkCreateXlibSurfaceKHR create_surface = (PFN_vkCreateXlibSurfaceKHR)
@@ -34,10 +48,10 @@ int main(void)
         .dpy = display, .window = window,
     };
     REQUIRE(create_surface(inst->instance, &info, NULL, &surface) == VK_SUCCESS);
-    pl_vulkan vk = pl_vulkan_create(log, pl_vulkan_params(
+    pl_vulkan vk = pl_vulkan_create_with_instance_extensions(log, pl_vulkan_params(
         .instance = inst->instance, .get_proc_addr = inst->get_proc_addr,
         .surface = surface,
-    ));
+    ), inst->extensions, inst->num_extensions);
     REQUIRE(vk);
     pl_swapchain sw = pl_vulkan_create_swapchain(vk, pl_vulkan_swapchain_params(.surface = surface));
     REQUIRE(sw);
@@ -65,9 +79,20 @@ int main(void)
             REQUIRE(pl_swapchain_submit_frame(sw));
             pl_swapchain_swap_buffers(sw);
         }
-        struct pl_swapchain_frame frame;
-        REQUIRE(pl_swapchain_start_frame(sw, &frame));
-        REQUIRE(pl_swapchain_cancel_frame(sw) == PL_SWAPCHAIN_CANCELLED);
+        // Repeated cancellations immediately after normal presentation must not
+        // wrap onto acquisition semaphores still in flight for queued presents.
+        for (int i = 0; i < 12; i++) {
+            struct pl_swapchain_frame frame;
+            REQUIRE(pl_swapchain_start_frame(sw, &frame));
+            REQUIRE(pl_swapchain_cancel_frame(sw) == PL_SWAPCHAIN_CANCELLED);
+        }
+        for (int i = 0; i < 3; i++) {
+            struct pl_swapchain_frame frame;
+            REQUIRE(pl_swapchain_start_frame(sw, &frame));
+            pl_tex_clear(vk->gpu, frame.fbo, (float[4]){0.5f, 0.5f, 0.5f, 1});
+            REQUIRE(pl_swapchain_submit_frame(sw));
+            pl_swapchain_swap_buffers(sw);
+        }
         REQUIRE(!pl_gpu_is_failed(vk->gpu));
         puts("PASS: native acquire/cancel, queued GPU work, repeated cancellation, resize, present, destroy");
     }

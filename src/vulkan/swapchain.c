@@ -1166,11 +1166,9 @@ static bool vk_sw_recreate(pl_swapchain sw, int w, int h)
 
     PL_ARRAY_CLEAR(current, current->images, num_images);
 
-    // Without swapchain_maintenance1, we cannot use a fence to know when an
-    // acquisition semaphore is safe to reuse. We allocate an extra "spare"
-    // to ensure we always have one available for vkAcquireNextImageKHR while
-    // the others are potentially still in flight.
-    PL_ARRAY_CLEAR(current, current->sems_in, num_images + !p->has_swapchain_maintenance1);
+    // Allocate an extra "spare" acquisition semaphore so vkAcquireNextImageKHR
+    // always has an idle semaphore before imgidx (and its fence) is known.
+    PL_ARRAY_CLEAR(current, current->sems_in, num_images + 1);
     for (int i = 0; i < current->sems_in.num; i++) {
         VK(vk->CreateSemaphore(vk->dev, &seminfo, PL_VK_ALLOC, &current->sems_in.elem[i]));
         snprintf(name, sizeof(name), "swapchain in #%d", i);
@@ -1259,8 +1257,11 @@ static bool vk_sw_start_frame(pl_swapchain sw,
 #endif
 
     for (int attempts = 0; attempts < 2; attempts++) {
+        // Keep idx_sems_in on this slot until the frame is submitted: failed
+        // acquires never signal sem_in, and vk_sw_cancel_frame retires sem_in
+        // to idle before returning so repeated cancels never wrap onto
+        // semaphores still in flight for queued presentations.
         VkSemaphore sem_in = p->current->sems_in.elem[p->current->idx_sems_in];
-        p->current->idx_sems_in = (p->current->idx_sems_in + 1) % p->current->sems_in.num;
         PL_TRACE(vk, "vkAcquireNextImageKHR signals 0x%"PRIx64, (uint64_t) sem_in);
 
         uint32_t imgidx = 0;
@@ -1280,8 +1281,10 @@ static bool vk_sw_start_frame(pl_swapchain sw,
                 // submitted. Cancellation must not leave an unsignalled fence
                 // that no presentation operation will ever signal.
             }
-            if (!vk_sw_image_init(sw, imgidx))
+            if (!vk_sw_image_init(sw, imgidx)) {
+                p->current->idx_sems_in = (p->current->idx_sems_in + 1) % p->current->sems_in.num;
                 goto error;
+            }
             pl_vulkan_release_ex(sw->gpu, pl_vulkan_release_params(
                 .tex        = p->current->images.elem[imgidx],
                 .layout     = VK_IMAGE_LAYOUT_UNDEFINED,
@@ -1388,6 +1391,8 @@ static enum pl_swapchain_cancel_result vk_sw_cancel_frame(pl_swapchain sw)
                 .pSemaphores = &hold.sem,
                 .pValues = &hold.value,
             }, UINT64_MAX) == VK_SUCCESS;
+            if (ok)
+                vk_poll_commands(vk, 0);
         }
         ok = ok && !vk->failed;
     }
@@ -1424,6 +1429,7 @@ static enum pl_swapchain_submit_result vk_sw_submit_frame_ex(
     uint32_t idx = current->last_imgidx;
     VkSemaphore sem_out = current->sems_out.elem[idx];
     current->last_imgidx = -1;
+    current->idx_sems_in = (current->idx_sems_in + 1) % current->sems_in.num;
     atomic_store(&p->frame_state, FRAME_IDLE);
 
     p->trace_token = params ? params->token : 0;
