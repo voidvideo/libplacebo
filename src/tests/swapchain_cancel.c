@@ -18,15 +18,18 @@ static VkResult release_result;
 static int holds, finishes, releases, creates, destroys, waits, acquires;
 static uint64_t held_value, waited_value;
 static VkSemaphore last_acquired_sem;
+static uint32_t next_acquire_imgidx;
+static int fence_waits;
 static struct vk_ctx context;
 
 bool test_hold(pl_gpu gpu, const struct pl_vulkan_hold_params *params)
 {
     holds++;
-    REQUIRE(params->semaphore.sem == (VkSemaphore) 42);
-    REQUIRE(params->semaphore.value > held_value);
-    REQUIRE(params->layout == VK_IMAGE_LAYOUT_GENERAL);
-    held_value = params->semaphore.value;
+    if (params->layout == VK_IMAGE_LAYOUT_GENERAL) {
+        REQUIRE(params->semaphore.sem == (VkSemaphore) 42);
+        REQUIRE(params->semaphore.value > held_value);
+        held_value = params->semaphore.value;
+    }
     return !fail_hold;
 }
 void test_release(pl_gpu gpu, const struct pl_vulkan_release_params *params)
@@ -44,7 +47,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL acquire_next_image(VkDevice dev,
     (void) fence;
     acquires++;
     last_acquired_sem = sem;
-    *out_idx = 0;
+    *out_idx = next_acquire_imgidx;
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL wait_fences(VkDevice dev,
+    uint32_t count, const VkFence *fences, VkBool32 wait_all, uint64_t timeout)
+{
+    (void) dev;
+    (void) count;
+    (void) fences;
+    (void) wait_all;
+    (void) timeout;
+    fence_waits++;
     return VK_SUCCESS;
 }
 void test_finish(pl_gpu gpu)
@@ -82,7 +96,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL release_images(VkDevice dev,
     const VkReleaseSwapchainImagesInfoKHR *info)
 {
     REQUIRE(waits && waited_value == held_value);
-    REQUIRE(info->imageIndexCount == 1 && info->pImageIndices[0] == 0);
+    REQUIRE(info->imageIndexCount == 1 && info->pImageIndices[0] == next_acquire_imgidx);
     releases++;
     return release_result;
 }
@@ -105,7 +119,9 @@ static void run_case(bool ext, int failure)
         .ReleaseSwapchainImagesEXT = ext ? release_images : NULL,
     };
     pl_mutex_init(&context.lock);
+    struct pl_gpu_t dummy_gpu = {0};
     struct pl_swapchain_t *sw = pl_zalloc_obj(NULL, sw, struct priv);
+    sw->gpu = &dummy_gpu;
     struct priv *p = PL_PRIV(sw);
     p->impl = vulkan_swapchain;
     p->vk = &context;
@@ -164,7 +180,9 @@ static void test_cancel_preserves_sems_in_slot(void)
         .ReleaseSwapchainImagesKHR = release_images,
     };
     pl_mutex_init(&context.lock);
+    struct pl_gpu_t dummy_gpu = {0};
     struct pl_swapchain_t *sw = pl_zalloc_obj(NULL, sw, struct priv);
+    sw->gpu = &dummy_gpu;
     struct priv *p = PL_PRIV(sw);
     p->impl = vulkan_swapchain;
     p->vk = &context;
@@ -196,14 +214,101 @@ static void test_cancel_preserves_sems_in_slot(void)
     pl_free(sw);
 }
 
+static void test_fenced_spare_swap_avoids_in_flight_sem_on_out_of_order_acquire(void)
+{
+    holds = finishes = releases = creates = destroys = waits = acquires = fence_waits = 0;
+    held_value = waited_value = 0;
+    fail_create = fail_hold = fail_gpu = fail_wait = false;
+    release_result = VK_SUCCESS;
+    last_acquired_sem = VK_NULL_HANDLE;
+    next_acquire_imgidx = 0;
+    context = (struct vk_ctx) {
+        .CreateSemaphore = create_sem,
+        .DestroySemaphore = destroy_sem,
+        .WaitSemaphores = wait_sems,
+        .WaitForFences = wait_fences,
+        .AcquireNextImageKHR = acquire_next_image,
+        .ReleaseSwapchainImagesKHR = release_images,
+    };
+    pl_mutex_init(&context.lock);
+    struct pl_gpu_t dummy_gpu = {0};
+    struct pl_swapchain_t *sw = pl_zalloc_obj(NULL, sw, struct priv);
+    sw->gpu = &dummy_gpu;
+    struct priv *p = PL_PRIV(sw);
+    p->impl = vulkan_swapchain;
+    p->vk = &context;
+    p->has_swapchain_maintenance1 = true;
+    pl_mutex_init(&p->lock);
+    atomic_init(&p->frame_state, FRAME_IDLE);
+    struct pl_tex_t tex0 = {0}, tex1 = {0}, tex2 = {0};
+    pl_tex images[] = {&tex0, &tex1, &tex2};
+    // sems[0..2] belong to images 0..2; sems[3] is the dedicated spare.
+    VkSemaphore sems[] = {(VkSemaphore) 200, (VkSemaphore) 201, (VkSemaphore) 202, (VkSemaphore) 203};
+    VkSemaphore sems_out[] = {(VkSemaphore) 300, (VkSemaphore) 301, (VkSemaphore) 302};
+    VkFence fences[] = {(VkFence) 400, (VkFence) 401, (VkFence) 402};
+    struct vk_swapchain current = {.last_imgidx = -1, .idx_sems_in = 0};
+    current.images.elem = images;
+    current.images.num = 3;
+    current.sems_in.elem = sems;
+    current.sems_in.num = 4;
+    current.sems_out.elem = sems_out;
+    current.sems_out.num = 3;
+    current.fences_out.elem = fences;
+    current.fences_out.num = 3;
+    p->current = &current;
+
+    // Acquire img 0 with spare (203), cancel -> spare 203 stays retired & reused.
+    struct pl_swapchain_frame frame;
+    next_acquire_imgidx = 0;
+    REQUIRE(pl_swapchain_start_frame(sw, &frame));
+    REQUIRE(last_acquired_sem == (VkSemaphore) 203);
+    REQUIRE(pl_swapchain_cancel_frame(sw) == PL_SWAPCHAIN_CANCELLED);
+    REQUIRE(sems[3] == (VkSemaphore) 203);
+
+    // Acquire img 0 with spare (203), submit -> swaps sems[0] (200) into spare;
+    // img 0 now owns 203 (in flight).
+    fail_hold = true; // short-circuit vk_sw_submit_frame_ex after swap & before GPU submit
+    next_acquire_imgidx = 0;
+    REQUIRE(pl_swapchain_start_frame(sw, &frame));
+    REQUIRE(last_acquired_sem == (VkSemaphore) 203);
+    REQUIRE(!pl_swapchain_submit_frame(sw));
+    REQUIRE(sems[0] == (VkSemaphore) 203);
+    REQUIRE(sems[3] == (VkSemaphore) 200);
+
+    // Out-of-order repeated acquires of img 1 & img 2 (never reacquiring img 0)
+    // must NEVER reuse img 0's in-flight semaphore (203)!
+    const uint32_t seq[] = {1, 2, 1, 2, 1, 1};
+    for (size_t i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+        next_acquire_imgidx = seq[i];
+        fail_hold = false;
+        REQUIRE(pl_swapchain_start_frame(sw, &frame));
+        REQUIRE(last_acquired_sem != (VkSemaphore) 203);
+        if (i % 2 == 0) {
+            REQUIRE(pl_swapchain_cancel_frame(sw) == PL_SWAPCHAIN_CANCELLED);
+        } else {
+            fail_hold = true;
+            REQUIRE(!pl_swapchain_submit_frame(sw));
+        }
+        REQUIRE(sems[0] == (VkSemaphore) 203);
+    }
+    REQUIRE(fence_waits == 8);
+    next_acquire_imgidx = 0;
+    pl_mutex_destroy(&p->lock);
+    pl_mutex_destroy(&context.lock);
+    pl_free(sw);
+}
+
 int main(void)
 {
     for (int ext = 0; ext < 2; ext++)
         for (int failure = 0; failure <= 5; failure++)
             run_case(ext, failure);
     test_cancel_preserves_sems_in_slot();
+    test_fenced_spare_swap_avoids_in_flight_sem_on_out_of_order_acquire();
 
+    struct pl_gpu_t dummy_gpu = {0};
     struct pl_swapchain_t *sw = pl_zalloc_obj(NULL, sw, struct priv);
+    sw->gpu = &dummy_gpu;
     struct priv *p = PL_PRIV(sw);
     p->vk = &context;
     REQUIRE(!pl_swapchain_can_cancel_frame(sw));

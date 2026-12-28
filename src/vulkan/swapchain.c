@@ -1257,11 +1257,17 @@ static bool vk_sw_start_frame(pl_swapchain sw,
 #endif
 
     for (int attempts = 0; attempts < 2; attempts++) {
-        // Keep idx_sems_in on this slot until the frame is submitted: failed
+        // Keep the acquisition semaphore slot fixed until submission: failed
         // acquires never signal sem_in, and vk_sw_cancel_frame retires sem_in
         // to idle before returning so repeated cancels never wrap onto
-        // semaphores still in flight for queued presentations.
-        VkSemaphore sem_in = p->current->sems_in.elem[p->current->idx_sems_in];
+        // semaphores still in flight for queued presentations. When present
+        // fences are active, always acquire with the dedicated spare slot
+        // (sems_in[images.num]) and swap it with sems_in[imgidx] on submit
+        // once fences_out[imgidx] has proved the old per-image semaphore idle.
+        const bool fenced_sems = p->current->fences_out.num > 0 &&
+            p->current->sems_in.num > p->current->images.num;
+        const int sem_slot = fenced_sems ? p->current->images.num : p->current->idx_sems_in;
+        VkSemaphore sem_in = p->current->sems_in.elem[sem_slot];
         PL_TRACE(vk, "vkAcquireNextImageKHR signals 0x%"PRIx64, (uint64_t) sem_in);
 
         uint32_t imgidx = 0;
@@ -1282,7 +1288,13 @@ static bool vk_sw_start_frame(pl_swapchain sw,
                 // that no presentation operation will ever signal.
             }
             if (!vk_sw_image_init(sw, imgidx)) {
-                p->current->idx_sems_in = (p->current->idx_sems_in + 1) % p->current->sems_in.num;
+                if (fenced_sems) {
+                    PL_SWAP(p->current->sems_in.elem[imgidx],
+                            p->current->sems_in.elem[sem_slot]);
+                } else {
+                    p->current->idx_sems_in =
+                        (p->current->idx_sems_in + 1) % p->current->sems_in.num;
+                }
                 goto error;
             }
             pl_vulkan_release_ex(sw->gpu, pl_vulkan_release_params(
@@ -1429,7 +1441,12 @@ static enum pl_swapchain_submit_result vk_sw_submit_frame_ex(
     uint32_t idx = current->last_imgidx;
     VkSemaphore sem_out = current->sems_out.elem[idx];
     current->last_imgidx = -1;
-    current->idx_sems_in = (current->idx_sems_in + 1) % current->sems_in.num;
+    if (current->fences_out.num > 0 && current->sems_in.num > current->images.num) {
+        PL_SWAP(current->sems_in.elem[idx],
+                current->sems_in.elem[current->images.num]);
+    } else {
+        current->idx_sems_in = (current->idx_sems_in + 1) % current->sems_in.num;
+    }
     atomic_store(&p->frame_state, FRAME_IDLE);
 
     p->trace_token = params ? params->token : 0;
