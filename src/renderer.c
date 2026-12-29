@@ -1727,6 +1727,8 @@ static bool pass_hook_prepared(struct pass_state *pass, struct img *img,
             hp.tex.params.initial_data = NULL;
         } else if (hook->input == PL_HOOK_SIG_COLOR) {
             hp.sh = img_sh(pass, img);
+            if (!hp.sh)
+                break;
         } else if (hook->input != PL_HOOK_SIG_NONE) {
             prepare_fail(p, PL_RENDERER_PREPARE_INVALID, "invalid hook input signature");
             break;
@@ -1860,6 +1862,8 @@ static bool pass_hook_list(struct pass_state *pass, struct img *img,
 
         case PL_HOOK_SIG_COLOR:
             hparams.sh = img_sh(pass, img);
+            if (!hparams.sh)
+                goto hook_error;
             break;
 
         case PL_HOOK_SIG_COUNT:
@@ -2663,6 +2667,8 @@ static bool pass_read_image(struct pass_state *pass)
 
         if (st->img.tex && st->img.tex->params.format->type == PL_FMT_UINT) {
             st->img.sh = img_sh(pass, &st->img);
+            if (!st->img.sh)
+                return false;
             st->img.err_msg = "Integer conversion failed";
             sh_describe(st->img.sh, "integer conversion");
             st->img.fmt = NULL; // pick float format instead
@@ -2880,6 +2886,8 @@ static bool pass_read_image(struct pass_state *pass)
     // Apply LUT logic and colorspace conversion
     enum pl_lut_type lut_type = guess_frame_lut_type(image, false);
     sh = img_sh(pass, &pass->img);
+    if (!sh)
+        return false;
     bool needs_conversion = true;
 
     if (lut_type == PL_LUT_NATIVE || lut_type == PL_LUT_CONVERSION) {
@@ -3205,13 +3213,17 @@ static bool pass_color_stage(struct pass_state *pass, struct img *img,
         if (hook->stages != stage)
             continue;
         pl_shader sh = img_sh(pass, img);
+        if (!sh)
+            return false;
         pl_shader_color_convert_ex(sh, current, &hook->color_input);
         struct pl_color_map_args mapping = *args;
         mapping.input = &hook->color_input;
         mapping.output = &hook->color_output;
         if (!pass_hook_list(pass, img, stage, &hook, 1, &mapping)) {
             PL_ERR(pass->rr, "Replacement color hook failed its shader contract");
-            img_sh(pass, img)->failed = true;
+            pl_shader failed_sh = img_sh(pass, img);
+            if (failed_sh)
+                failed_sh->failed = true;
             return false;
         }
         *current = hook->color_output;
@@ -3232,6 +3244,8 @@ static bool pass_map_colors(struct pass_state *pass)
 
     struct img *img = &pass->img;
     pl_shader sh = img_sh(pass, img);
+    if (!sh)
+        return false;
 
     bool prelinearized = false;
     bool need_conversion = true;
@@ -3331,7 +3345,9 @@ static bool pass_map_colors(struct pass_state *pass)
         // native color pipeline and target conversion.
         if (!color_hooks_valid(params)) {
             PL_ERR(rr, "Invalid replacement color hook contract");
-            img_sh(pass, img)->failed = true;
+            pl_shader failed_sh = img_sh(pass, img);
+            if (failed_sh)
+                failed_sh->failed = true;
             return false;
         }
         const struct pl_color_repr decoded_repr = img->repr;
@@ -3354,6 +3370,8 @@ static bool pass_map_colors(struct pass_state *pass)
         if (!pass_color_stage(pass, img, PL_HOOK_TONE_MAP, &current, &args))
             return false;
         sh = img_sh(pass, img);
+        if (!sh)
+            return false;
         args.input = &current;
         args.skip_tone_mapping = tone != NULL;
         args.skip_gamut_mapping = gamut != NULL;
@@ -3372,6 +3390,8 @@ static bool pass_map_colors(struct pass_state *pass)
         if (!linear_mixer_input(params))
             return pass_finish_colors(pass, &current, &args);
         sh = img_sh(pass, img);
+        if (!sh)
+            return false;
         pl_shader_color_convert_ex(sh, &current, &target_domain);
 
     } else {
@@ -3406,6 +3426,8 @@ static bool pass_finish_colors(struct pass_state *pass, const struct pl_color_do
     const struct pl_frame *target = &pass->target;
     pl_renderer rr = pass->rr;
     pl_shader sh = img_sh(pass, img);
+    if (!sh)
+        return false;
     pl_shader_set_alpha(sh, &img->repr, PL_ALPHA_INDEPENDENT);
     const struct pl_color_repr decoded_repr = img->repr;
     struct pl_color_domain current = input ? *input : (struct pl_color_domain) {.color = img->color};
@@ -3419,6 +3441,8 @@ static bool pass_finish_colors(struct pass_state *pass, const struct pl_color_do
     if (!pass_color_stage(pass, img, PL_HOOK_COLOR_CONVERT, &current, mapping ? mapping : &args))
         return false;
     sh = img_sh(pass, img);
+    if (!sh)
+        return false;
     pl_shader_color_convert_ex(sh, &current, &output);
     if (target->icc)
         pl_icc_encode(sh, target->icc, &rr->icc_state[ICC_TARGET]);
@@ -3858,6 +3882,8 @@ static bool pass_output_target(struct pass_state *pass)
         };
 
         pl_shader sh = img_sh(pass, img);
+        if (!sh)
+            return false;
         GLSL("float radius = "$";                           \n"
              "vec2 size2 = vec2("$", "$");                  \n"
              "vec2 relpos = "$";                            \n"
@@ -3939,6 +3965,8 @@ static bool pass_output_target(struct pass_state *pass)
 
     pass_hook(pass, img, PL_HOOK_PRE_OUTPUT);
     pl_shader sh = img_sh(pass, img);
+    if (!sh)
+        return false;
 
     enum pl_clear_mode background = params->background;
     if (params->blend_against_tiles)
@@ -4115,7 +4143,10 @@ static bool pass_output_target(struct pass_state *pass)
 
             // Single plane, so we can directly re-use the img shader unless
             // it's incompatible with the FBO capabilities
-            bool is_comp = pl_shader_is_compute(img_sh(pass, img));
+            pl_shader plane_sh = img_sh(pass, img);
+            if (!plane_sh)
+                return false;
+            bool is_comp = pl_shader_is_compute(plane_sh);
             if (is_comp && !plane->texture->params.storable) {
                 struct pl_sample_src intermediate = {0};
                 if (!img_source(pass, img, &intermediate)) {
@@ -4127,6 +4158,8 @@ static bool pass_output_target(struct pass_state *pass)
             }
 
             sh = img_sh(pass, img);
+            if (!sh)
+                return false;
             img->sh = NULL;
 
         }

@@ -156,9 +156,29 @@ static void color_transform_tests(pl_log log, pl_gpu gpu)
     pl_shader_free(&sh);
 }
 
+static void null_shader_tests(pl_log log)
+{
+    REQUIRE(pl_shader_is_failed(NULL));
+    REQUIRE(!pl_shader_is_compute(NULL));
+    REQUIRE(!sh_require(NULL, PL_SHADER_SIG_COLOR, 0, 0));
+    REQUIRE(!sh_subpass(NULL, NULL));
+
+    pl_shader sh = pl_shader_alloc(log, NULL);
+    REQUIRE(sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0));
+    REQUIRE(!sh_subpass(sh, NULL));
+    pl_shader_free(&sh);
+
+    // Must return safely without dereferencing a NULL shader
+    pl_shader_color_map_ex(NULL, NULL, pl_color_map_args(
+        .src = pl_color_space_hdr10,
+        .dst = pl_color_space_srgb,
+    ));
+}
+
 int main()
 {
     pl_log log = pl_test_logger();
+    null_shader_tests(log);
     custom_profile_marker_tests(log);
     matrix_chain_tests(log);
     pl_gpu gpu = pl_gpu_dummy_create(log, NULL);

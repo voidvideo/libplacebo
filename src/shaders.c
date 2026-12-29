@@ -199,7 +199,7 @@ static void *sh_memdup(pl_shader sh, const void *data, size_t size, size_t align
 
 bool pl_shader_is_failed(const pl_shader sh)
 {
-    return sh->failed;
+    return !sh || sh->failed;
 }
 
 struct pl_glsl_version sh_glsl(const pl_shader sh)
@@ -288,7 +288,7 @@ bool sh_try_compute(pl_shader sh, int bw, int bh, bool flex, size_t mem)
 
 bool pl_shader_is_compute(const pl_shader sh)
 {
-    return sh->type == SH_COMPUTE;
+    return sh && sh->type == SH_COMPUTE;
 }
 
 bool pl_shader_output_size(const pl_shader sh, int *w, int *h)
@@ -775,6 +775,9 @@ static const char *samplers2D[] = {
 
 ident_t sh_subpass(pl_shader sh, pl_shader sub)
 {
+    if (!sh || !sub)
+        return NULL_IDENT;
+
     pl_assert(sh->mutable);
 
     if (sub->failed) {
@@ -1005,6 +1008,9 @@ const struct pl_shader_res *pl_shader_finalize(pl_shader sh)
 
 bool sh_require(pl_shader sh, enum pl_shader_sig insig, int w, int h)
 {
+    if (!sh)
+        return false;
+
     if (sh->failed) {
         SH_FAIL(sh, "Attempting to modify a failed shader!");
         return false;
